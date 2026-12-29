@@ -1,0 +1,10 @@
+{
+  "kind": "bridge",
+  "host": "192.168.56.11",
+  "port": 30443,
+  "workspace": "C:\\VMWorkspace",
+  "hostRoot": "D:\\VMWorkspace\\Windows",
+  "certFile": "D:\\Private\\VM\\client-cert.pem",
+  "keyFile": "D:\\Private\\VM\\client-key.pem",
+  "serverSha256": "<REPLACE WITH VERIFIED GUEST CERTIFICATE SHA256>"
+}

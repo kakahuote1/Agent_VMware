@@ -1,0 +1,5 @@
+[mcp_servers.agent_vmware]
+command = 'D:\Apps\Agent_VMware\runtime\node.exe'
+args = ['--disable-warning=ExperimentalWarning', 'D:\Apps\Agent_VMware\dist\cli.js', 'serve', '--client', 'codex']
+startup_timeout_sec = 20
+tool_timeout_sec = 120

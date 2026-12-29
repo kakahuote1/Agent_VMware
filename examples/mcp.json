@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "agent_vmware": {
+      "command": "D:\\Apps\\Agent_VMware\\runtime\\node.exe",
+      "args": [
+        "--disable-warning=ExperimentalWarning",
+        "D:\\Apps\\Agent_VMware\\dist\\cli.js",
+        "serve",
+        "--client",
+        "codex"
+      ],
+      "timeout": 120
+    }
+  }
+}

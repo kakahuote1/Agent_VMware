@@ -1,0 +1,12 @@
+node_modules/
+dist/
+tmp/
+release/*
+!release/.gitkeep
+*.tsbuildinfo
+*.user
+*.db*
+*.pem
+*.pfx
+*.log
+.env

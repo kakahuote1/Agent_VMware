@@ -1,0 +1,29 @@
+{
+  "name": "agent-vmware",
+  "version": "1.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Local VMware Workstation automation with explicit machine and guest sessions",
+  "engines": {
+    "node": ">=22.16.0"
+  },
+  "bin": {
+    "agent-vmware": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node native/build.mjs",
+    "start": "node dist/cli.js serve",
+    "check": "tsc --noEmit",
+    "test": "npm run build && node --test --test-concurrency=2 --test-timeout=90000 \"tests/*.test.mjs\"",
+    "release": "node scripts/release.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.30.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.7",
+    "ssh2": "1.17.0",
+    "typescript": "5.9.3"
+  }
+}

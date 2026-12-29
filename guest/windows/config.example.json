@@ -1,0 +1,12 @@
+{
+  "version": 3,
+  "bindAddress": "<exact guest private IPv4>",
+  "allowedPeer": "<exact host private IPv4>",
+  "port": 30443,
+  "serverSha256": "<SHA256 of this guest server certificate DER>",
+  "clientSha256": "<SHA256 of its authorized host client certificate DER>",
+  "workspace": "C:\\VMWorkspace",
+  "state": "C:\\VMPrivate\\Receipts",
+  "programs": {},
+  "apps": {}
+}

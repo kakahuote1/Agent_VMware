@@ -1,0 +1,6 @@
+{
+  "kind": "ssh",
+  "alias": "linux-lab",
+  "workspace": "/srv/vm-workspace",
+  "hostRoot": "D:\\VMWorkspace\\Linux"
+}
