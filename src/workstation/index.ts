@@ -22,6 +22,11 @@ interface Status {
     listed?: boolean
     suspend?: string
     blocker?: string
+    stage?: string
+    elapsedMs?: number
+    exitCode?: number
+    attempts?: number
+    firstFailure?: { stage: string; blocker: string; elapsedMs: number; exitCode?: number }
     bootId?: string
     pauseDistinguished?: boolean
   }
@@ -103,15 +108,45 @@ export class Workstation {
     return parseRunning(await this.invoke(['list'], ctx))
   }
 
-  private async observe(vmx: string, ctx: Context, machine?: Vmx): Promise<Status> {
+  private async observe(vmx: string, ctx: Context, machine?: Vmx, sampleAgain = false): Promise<Status> {
     let model: Vmx
     try { model = machine ?? await readVmx(vmx) } catch (e) {
       return status(codeOf(e) === 'VM_MISSING' ? 'missing' : 'inaccessible',
-        { source: 'vmx', blocker: codeOf(e) })
+        { source: 'vmx', stage: 'vmx', blocker: codeOf(e) })
     }
+    const start = Date.now()
+    const first = await this.sample(vmx, ctx, model, sampleAgain)
+    if (!sampleAgain) return first
+    const evidence = first.evidence
+    evidence.attempts = 1
+    evidence.elapsedMs = Date.now() - start
+    if (ctx.signal?.aborted || evidence.blocker === 'CANCELLED') throw new Fault('CANCELLED', 'Status query cancelled.')
+    if (first.powerState !== 'unknown' || evidence.blocker !== 'TIMEOUT' ||
+        !model.uuid || ctx.deadline - Date.now() < 750) return first
+    // Only a read may be repeated. Never merge observations from different attempts.
+    await sleep(150, undefined, { signal: ctx.signal }).catch(() => { throw new Fault('CANCELLED', 'Status query cancelled.') })
+    remaining(ctx)
+    const current = await readVmx(vmx)
+    if (model.uuid !== current.uuid) throw new Fault('IDENTITY_CHANGED', 'VM identity changed during power checks.')
+    const next = await this.sample(vmx, ctx, current, false)
+    if (ctx.signal?.aborted || next.evidence.blocker === 'CANCELLED') throw new Fault('CANCELLED', 'Status query cancelled.')
+    next.evidence.attempts = 2
+    next.evidence.elapsedMs = Date.now() - start
+    next.evidence.firstFailure = { stage: evidence.stage!, blocker: evidence.blocker,
+      elapsedMs: evidence.elapsedMs, exitCode: evidence.exitCode }
+    return next
+  }
+
+  private async sample(vmx: string, ctx: Context, model: Vmx, reserve: boolean): Promise<Status> {
+    let listed: boolean | undefined
     try {
-      const listed = (await this.running(ctx)).some(p => pathKey(p) === pathKey(vmx))
+      const budget = remaining(ctx)
+      const listCtx = reserve && budget >= 12000
+        ? { ...ctx, deadline: Date.now() + Math.min(10000, Math.floor(budget / 2)) } : ctx
+      listed = (await this.running(listCtx)).some(p => pathKey(p) === pathKey(vmx))
+      remaining(ctx)
       const proof = await this.probe?.(vmx, ctx)
+      remaining(ctx)
       const evidence = { source: proof ? 'vmrun+vmx+' + proof.source : 'vmrun+vmx', listed, pauseDistinguished: !!proof,
         suspend: model.suspend, bootId: proof?.bootId }
       if ((proof && !['powered_off', 'running', 'paused', 'suspended'].includes(proof.state))
@@ -128,7 +163,12 @@ export class Workstation {
         return status('unknown', { ...evidence, blocker: 'VM_STATE_FILES_UNVERIFIED' })
       return status('not_listed', { ...evidence, blocker: 'POWERED_OFF_PROOF_REQUIRED' })
     } catch (e) {
-      return status('unknown', { source: 'vmrun+vmx', blocker: codeOf(e) })
+      const detail = e instanceof Fault ? e.details : {}
+      const stage = listed === undefined ? 'vmrun.list' :
+        detail.stage === 'vmcli' || detail.stage === 'vix' ? detail.stage : 'probe'
+      return status('unknown', { source: listed === undefined ? 'vmx' : 'vmrun+vmx',
+        stage, listed, suspend: model.suspend, blocker: codeOf(e),
+        exitCode: Number.isInteger(detail.exitCode) ? detail.exitCode : undefined })
     }
   }
 
@@ -215,6 +255,8 @@ export class Workstation {
     const noop = previous === goal && verb !== 'reset'
     if (starting && previous === 'suspended' && args.resume !== true)
       throw new Fault('RESUME_REQUIRED', 'Explicitly acknowledge resuming the suspended session.')
+    if (starting && args.resume === true && !noop && previous !== 'suspended')
+      throw new Fault('RESUME_PRECONDITION', 'Resume requires a verified suspended checkpoint.', { previous, evidence: initial.evidence })
     if (starting && previous === 'not_listed' && args.acknowledgeNotListed !== true)
       throw new Fault('NOT_LISTED_ACK_REQUIRED', 'The VM is absent from a complete list. Confirm this start explicitly.')
     if (!noop && (starting ? !['not_listed', 'powered_off', 'suspended'].includes(previous)
@@ -253,7 +295,7 @@ export class Workstation {
     remaining(ctx)
     if (op === 'running') return this.running(ctx)
     checkVmx(vmx)
-    if (op === 'status') return this.observe(vmx, ctx)
+    if (op === 'status') return this.observe(vmx, ctx, undefined, true)
     if (op.startsWith('snapshot.')) return this.snapshot(vmx, op, args, ctx)
     if (op.startsWith('power.')) return this.power(vmx, op, args, ctx)
     const model = await readVmx(vmx)

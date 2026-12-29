@@ -59,7 +59,7 @@ try{
   assert(existsSync(join(portable,"tests/node_modules/ssh2/package.json")));
   assert(existsSync(join(portable,"guest/windows/Bridge.cs")));
   const tests=readdirSync(join(source,"tests")).filter(n=>n.endsWith(".test.mjs")).sort();
-  assert(tests.length>=8,"Incomplete regression suite");
+  assert(tests.length>=12 && tests.includes("bridge-ready.test.mjs") && tests.includes("mcp-result.test.mjs"),"Incomplete regression suite");
   const files=tests.map(n=>join("tests",n));
   for(const file of files)assert(existsSync(join(portable,file)),file);
   console.log("Running installed suite",files);
@@ -68,7 +68,7 @@ try{
   });
   console.log(output);
   const passed=Number(output.match(/^# pass (\d+)/m)?.[1]);
-  assert(passed>=(process.env.AGENT_VMWARE_TEST_LOOPBACK==="1"?88:85),"Incomplete installed package validation, passed "+passed);
+  assert(passed>=(process.env.AGENT_VMWARE_TEST_LOOPBACK==="1"?108:105),"Incomplete installed package validation, passed "+passed);
   if(process.env.AGENT_VMWARE_TEST_LOOPBACK==="1")assert.match(output,/^# skipped 0\r?$/m);
 }finally{
   if(dirname(work)===scratch&&basename(work).startsWith("release-"))rmSync(work,{recursive:true,force:true,maxRetries:4});

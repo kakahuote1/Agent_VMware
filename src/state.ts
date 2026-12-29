@@ -50,17 +50,29 @@ export class State {
       return this.target(id);
     });
   }
-  observePower(t:Target,state:string) {
+  observePower(t:Target,state:string,timedOut=false) {
     return this.tx(()=>{
       this.check(t);
       if(this.one("SELECT op FROM leases WHERE vmId=?",t.id)) return this.target(t.id);
       const old=this.target(t.id).power;
-      if(old && old!==state) this.bump(t.id);
+      // A timed-out observation cannot prove a power transition. Quarantine the
+      // existing running session until a new observation confirms it. Do not
+      // keep approvals valid across the gap, even for the same guest.
+      if(state==="unknown"&&timedOut&&(old==="running"||old==="unverified")){
+        this.run("UPDATE machines SET power='unverified' WHERE id=?",t.id);
+        this.run("DELETE FROM approvals WHERE vmId=?",t.id);
+        return this.target(t.id);
+      }
+      const previous=old==="unverified"?"running":old;
+      if(previous && previous!==state)this.bump(t.id);
       this.run("UPDATE machines SET power=? WHERE id=?",state,t.id);
       return this.target(t.id);
     });
   }
   invalidate(t:Target) {this.tx(()=>{this.check(t);this.bump(t.id);});}
+  private requirePower(t:Target) {
+    ensure(this.target(t.id)?.power!=="unverified","POWER_UNVERIFIED","电源探测超时，请先重新查询状态并核实运行证据");
+  }
   check(t:Target) {
     const m=this.target(t.id);
     ensure(m && t.generation===m.generation && m.fingerprint===t.fingerprint,"STALE_GENERATION","机器状态或登记已变化，请重新检查");
@@ -68,6 +80,7 @@ export class State {
   openSession(t:Target,owner:string,id:string,identity:string) {
     return this.tx(()=>{
       this.check(t);
+      this.requirePower(t);
       ensure(!this.one("SELECT op FROM leases WHERE vmId=?",t.id),"BUSY","机器正在变更");
       const old=this.target(t.id).incarnation;
       if(old && old!==identity) this.bump(t.id);
@@ -80,6 +93,7 @@ export class State {
   session(t:Target,owner:string,id:string):string {
     return this.tx(()=>{
       this.check(t);
+      this.requirePower(t);
       const row=this.one("SELECT * FROM sessions WHERE id=? AND owner=? AND vmId=? AND generation=? AND expires>?",id,owner,t.id,t.generation,this.now());
       ensure(row,"SESSION_INVALID","连接已过期或不属于当前任务，请重新连接");
       this.run("UPDATE sessions SET expires=? WHERE id=?",this.now()+IDLE,id);
@@ -102,6 +116,7 @@ export class State {
   begin(t:Target,owner:string,request:string,action:string,fingerprint:string,approval?:string) {
     return this.tx(()=>{
       this.check(t);
+      this.requirePower(t);
       const old:Receipt=this.one("SELECT * FROM operations WHERE vmId=? AND owner=? AND requestId=?",t.id,owner,request);
       if(old) {
         ensure(old.fingerprint===fingerprint && old.generation===t.generation,"REQUEST_CONFLICT","请求编号已用于不同参数或代次",{operationId:old.operationId});
@@ -160,7 +175,7 @@ export class State {
   }
   preview(t:Target,owner:string,fingerprint:string,preview:object) {
     const id=randomUUID(),expires=this.now()+600000;
-    this.check(t);
+    this.check(t);this.requirePower(t);
     this.run("DELETE FROM approvals WHERE expires<=?",this.now());
     this.run("INSERT INTO approvals VALUES(?,?,?,?,?,?,0,?,0)",id,t.id,owner,t.generation,fingerprint,expires,JSON.stringify(preview));
     return {approvalId:id,expires,preview};

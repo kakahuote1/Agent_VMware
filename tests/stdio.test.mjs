@@ -57,11 +57,13 @@ test("X03 real MCP initialize/list/call/errors/transport-close, four tools only,
     assert.equal(client.getServerVersion().version,VERSION);
     assert.deepEqual((await client.listTools()).tools.map(t=>t.name),["find","inspect","run","workflow"].map(op=>"Agent_VMware_"+op));
     const response=await call("find",{kind:"machines",query:"测试"});
+    assert.deepEqual(JSON.parse(response.content[0].text),response.structuredContent);
     assert.equal(response.structuredContent.total,1);
     assert.equal(response.structuredContent.machines[0].listed,null);
     assert.equal((await call("inspect",{kind:"status",vmId})).structuredContent.powerState,"unknown");
     const unauthorized=await call("run",{action:"power.start",requestId:"attempt",generation:1,vmId});
     assert.equal(unauthorized.isError,true);
+    assert.deepEqual(JSON.parse(unauthorized.content[0].text),unauthorized.structuredContent);
     assert.equal(unauthorized.structuredContent.code,"PERMISSION_DENIED");
     const invalid=await call("inspect",{kind:"hardware"});
     assert.equal(invalid.isError,true);

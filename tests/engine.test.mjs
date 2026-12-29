@@ -20,7 +20,11 @@ function setup(t,options={}){
     read:async()=>({name:"a",uuid:options.uuid??machine.uuid}),
     host:async(c,m,op,args,ctx)=>{
       if(op==="running")return [machine.vmx];
-      if(op==="status")return {powerState:options.power??"running",evidence:{}};
+      if(op==="status")return {powerState:options.power??"running",evidence:options.evidence??{}};
+      if(op==="power.start"||op==="power.suspend"){
+        await ctx.beforeDispatch?.();log.push(op);options.power=op==="power.start"?"running":"suspended";
+        return {powerState:options.power,powerVerified:true};
+      }
       if(op==="power.pause"||op==="power.unpause"){
         await ctx.beforeDispatch?.();options.power=op==="power.pause"?"paused":"running";
         return {powerState:options.power};
@@ -29,7 +33,10 @@ function setup(t,options={}){
       await ctx.beforeDispatch?.();log.push(op);return {phase:"verified"};
     },
     guest:async(p,op,a,ctx)=>{
-      if(op==="connect")return {binding:options.binding??machine.guestBinding,identity:"boot",capabilities:["file.read","file.stat","command"],ready:true,...options.handshake};
+      if(op==="connect"){
+        options.onConnect?.(a);
+        return {binding:options.binding??machine.guestBinding,identity:"boot",capabilities:["file.read","file.stat","command"],ready:true,...options.handshake};
+      }
       if(op==="disconnect")return {};
       assert.equal(a.expectedIdentity,"boot");
       await ctx.beforeDispatch?.();log.push(op);
@@ -47,6 +54,74 @@ function setup(t,options={}){
   const connect=async()=>({sessionId:(await run("connect",{requestId:"connect"})).sessionId});
   return {e,cfg,state,log,run,connect,engine};
 }
+test("X01 status timeout blocks a session until running is reconfirmed, without inventing a power change",async t=>{
+  const options={};
+  const {run,e,state,connect,log}=setup(t,options);
+  const status=()=>e.invoke("inspect",{vmId:"vm",kind:"status"});
+  const session=await connect();
+  const read=()=>e.invoke("inspect",{...target,...session,kind:"file.stat",path});
+  const token=state.preview(state.target("vm"),"test","fp",{}).approvalId;
+  state.grant(token);
+  options.power="unknown";options.evidence={blocker:"TIMEOUT",stage:"vix",listed:true};
+  for(let n=0;n<2;n++){
+    const row=await status();assert.equal(row.powerState,"unknown");assert.equal(row.generation,1);
+    await assert.rejects(read(),expect("POWER_UNVERIFIED"));
+    await assert.rejects(run("command",{...session,program:"demo"}),expect("POWER_UNVERIFIED"));
+    await assert.rejects(connect(),err=>err.code==="POWER_UNVERIFIED"&&err.details.evidence.stage==="vix");
+  }
+  assert.deepEqual(log,[]);
+  assert.throws(()=>state.approval(token),expect("APPROVAL_INVALID"));
+  options.power="running";options.evidence={};
+  assert.equal((await status()).generation,1);
+  assert((await read()).exists);
+  options.power="unknown";options.evidence={blocker:"TIMEOUT"};
+  await status();
+  options.power="suspended";options.evidence={};
+  assert.equal((await status()).generation,2);
+  await assert.rejects(read(),expect("STALE_GENERATION"));
+});
+test("X01 a contradictory listing or invalid probe invalidates the guest immediately",async t=>{
+  for(const evidence of [{blocker:"TIMEOUT",listed:false},{blocker:"POWER_CONFLICT"},{blocker:"POWER_PROBE_FAILED"}]){
+    const options={};
+    const {e,run,connect}=setup(t,options);const session=await connect();
+    Object.assign(options,{power:"unknown",evidence});
+    assert.equal((await e.invoke("inspect",{kind:"status",vmId:"vm"})).generation,2);
+    await assert.rejects(run("command",{...session,program:"demo"}),expect("STALE_GENERATION"));
+  }
+});
+test("W13 explicit resume uses a fresh paired session and no automatic login or power replay",async t=>{
+  const connects=[];
+  const options={onConnect:a=>connects.push(a),handshake:{readiness:{attempts:2,stage:"ready",lastRetry:"clock"}}};
+  const {run,cfg,e,log}=setup(t,options);
+  await assert.rejects(run("connect",{waitForReady:true}),expect("UNSUPPORTED"));
+  Object.assign(cfg.profiles.linux,{kind:"bridge",host:"127.0.0.1",port:30443});
+  const status=()=>e.invoke("inspect",{kind:"status",vmId:"vm"});
+  const first=await run("connect",{generation:(await status()).generation});
+  const stop=await run("power.suspend",{generation:first.generation,requestId:"pause"});
+  await assert.rejects(run("connect",{generation:stop.generation,waitForReady:true}),expect("VM_NOT_RUNNING"));
+  const start=await run("power.start",{generation:stop.generation,requestId:"resume",resume:true});
+  const next=await run("connect",{generation:start.generation,channel:"bridge",autoStart:false,waitForReady:true});
+  assert.notEqual(next.sessionId,first.sessionId);
+  assert.deepEqual(connects.map(a=>a.waitForReady),[undefined,true]);
+  assert.deepEqual(next.readiness,options.handshake.readiness);
+  await assert.rejects(e.invoke("inspect",{kind:"file.stat",...target,path,generation:next.generation,sessionId:first.sessionId}),expect("SESSION_INVALID"));
+  assert((await e.invoke("inspect",{kind:"file.stat",...target,path,generation:next.generation,sessionId:next.sessionId})).exists);
+  assert.deepEqual(log,["power.suspend","power.start","file.stat"]);
+});
+test("W01 rejected expired guest sessions cannot satisfy cached workflow waits",async t=>{
+  const options={callback:()=>{throw new Fault("SESSION_EXPIRED","expired")}};
+  const {connect,e,cfg}=setup(t,options);
+  cfg.profiles.linux.kind="bridge";
+  const session=await connect();
+  const read=s=>e.invoke("inspect",{...target,...s,kind:"file.stat",path});
+  await assert.rejects(read(session),expect("SESSION_EXPIRED"));
+  await assert.rejects(read(session),expect("SESSION_INVALID"));
+  await assert.rejects(e.invoke("workflow",{...target,...session,action:"execute",requestId:"old-session",steps:[
+    {id:"ready",op:"wait",expect:{capability:"file.read",ready:true}}
+  ]}),expect("SESSION_INVALID"));
+  options.callback=undefined;
+  assert((await read(await connect())).exists);
+});
 test("V11/X01 pause invalidates the guest before the next status; unpause advances once",async t=>{
   const {run,e,log,connect}=setup(t);
   const session=await connect();

@@ -7,6 +7,7 @@ import {randomBytes} from "node:crypto";
 import assert from "node:assert/strict";
 import {Client} from "@modelcontextprotocol/sdk/client/index.js";
 import {StdioClientTransport} from "@modelcontextprotocol/sdk/client/stdio.js";
+import {mcpResult} from "./mcp-result.mjs";
 import {readVmx} from "../dist/workstation/index.js";
 import {State} from "../dist/state.js";
 import {baseConfig} from "../dist/config.js";
@@ -30,17 +31,17 @@ writeFileSync(vmx,[
  'isolation.tools.paste.disable = "TRUE"','tools.syncTime = "FALSE"',
  'mks.enable3d = "FALSE"','bios.bootDelay = "3000"','gui.exitOnCLIHLT = "FALSE"'
 ].join("\n")+"\n",{flag:"wx"});
-const client=new Client({name:"local-acceptance",version:"1.0.1"});
+const client=new Client({name:"local-acceptance",version:"1.0.2"});
 const scope={vmId:"disposable"};
 const run=(action,generation,extra={})=>invoke("run",{...scope,action,generation,requestId:action.replaceAll(".","-")+"-"+randomBytes(4).toString("hex"),timeoutMs:90000,...extra});
 const status=()=>invoke("inspect",{...scope,kind:"status"});
 const trace=[];
 async function invoke(name,args){
   const res=await client.callTool({name:"Agent_VMware_"+name,arguments:args},undefined,{timeout:100000});
-  const d=res.structuredContent;
+  const d=mcpResult(res);
   const row={action:args.action??args.kind,ok:d?.ok,code:d?.code,power:d?.powerState,phase:d?.phase,generation:d?.generation,reason:d?.cause??d?.evidence?.blocker};
   trace.push(row);console.log(JSON.stringify(row));
-  if(res.isError)throw Object.assign(new Error(d.code),{code:d.code,result:d});
+  if(!d.ok)throw Object.assign(new Error(d.code),{code:d.code,result:d});
   return d;
 }
 const vm=(...args)=>execFileSync(vmrun,["-T","ws",...args],{timeout:60000,windowsHide:true,encoding:"utf8"});
@@ -125,7 +126,7 @@ try{
     st=await status();
   }else await invoke("inspect",{kind:"snapshot.tree",...scope});
   if(st.powerState==="not_listed"||st.powerState==="suspended"){
-    await run("power.start",st.generation,{acknowledgeNotListed:true,resume:true});st=await status();
+    await run("power.start",st.generation,st.powerState==="suspended"?{resume:true}:{acknowledgeNotListed:true});st=await status();
   }
   const paused=vmcli?await authorized("power.suspend",st.generation,{mode:"hard"}):await run("power.suspend",st.generation);
   assert.equal(paused.powerState,"suspended");

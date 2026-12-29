@@ -31,7 +31,8 @@ define("connection","inspect","host","inspect",{wait:z.boolean().optional()});
 define("variable","inspect","host","inspect",{name:label});
 define("operation","inspect","local","inspect",{operationId:id});
 define("transfer","inspect","local","inspect",{transferId:id});
-define("connect","run","guest","connect",{channel:z.enum(["ssh","bridge","bridge-v2"]).optional(),autoStart:z.literal(false).optional()},false,false);
+define("connect","run","guest","connect",{channel:z.enum(["ssh","bridge","bridge-v2"]).optional(),autoStart:z.literal(false).optional(),
+  waitForReady:z.boolean().optional().describe("Wait within timeoutMs for the paired v3 bridge after resume. Never starts the VM.")},false,false);
 define("disconnect","run","guest","connect",{},false);
 define("power.start","run","host","power",{resume:z.boolean().optional(),acknowledgeNotListed:z.boolean().optional(),waitForIp:z.boolean().optional()});
 define("power.stop","run","host","power",{mode});

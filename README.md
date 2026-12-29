@@ -1,4 +1,4 @@
-# Agent_VMware 1.0.1
+# Agent_VMware 1.0.2
 
 一个 Windows stdio MCP 入口管理多台本地 VMware Workstation 虚拟机。主机管理使用 vmrun，可选本机 vmcli 与 VIX 或只读 REST 探针。Linux 接入使用系统 OpenSSH 与 SFTP，Windows 使用包内 Bridge v3。每个客户端有独立进程，同一用户的进程共用本机登记和 SQLite 状态库。工具不按虚拟机数量增加。
 
@@ -35,6 +35,15 @@
 5. 参照 [Codex 配置](examples/mcp.toml) 或 [JSON 配置](examples/mcp.json) 为每个客户端只增加一个 stdio 服务，调整绝对路径、客户端名称与超时。先保留旧工具只读对比。当前脚本不会代写客户端配置、自动改网络或激活 Windows 服务。示例里的 `--client` 是本机策略选择器，无法隔离同一操作系统账户下可直接改写配置的程序。
 
 Windows 使用 [Windows 说明](docs/windows.md) 和 `examples/windows.json`。客户机中的 v3 程序在便携包的 `windows-guest`，由受限普通账户启动。先核验双向证书与目录权限。旧 HTTP Bridge 只能检查指定端点的连通性。没有默认网段搜索、共享认证头或隐式登录。
+
+### 从挂起恢复 Windows
+
+已配对的 Bridge v3 使用证书连接。宿主 1.0.2 兼容来宾介质 1.0.1。保留原证书、指纹和 Windows 登录策略。首次开机或注销后须先正常登录，桌面控制还要求用户解锁。
+
+1. 读取 `inspect.status` 并核对机器与代次。仅在明确允许恢复且状态为 `suspended` 时调用一次 `power.start`，指定 `resume:true`。该参数禁止在已关机或挂起证据缺失时冷启动。
+2. 确认返回 `powerVerified:true` 和 `running`，使用最新代次执行 `connect`，指定 `channel:"bridge"`、`autoStart:false` 和 `waitForReady:true`。可用 `timeoutMs:60000` 为网络和时钟恢复留出时间。就绪回执见 `readiness`。
+3. 用新会话执行 `file.stat` 读取 `workspace:/`，退出前 `disconnect`。桌面能力单独看 `interactive`。遇到 `POWER_UNVERIFIED` 先核查状态，旧会话过期时重新连接。
+4. 外层客户端可用 `scripts/mcp-result.mjs` 的 `mcpResult(reply)` 解析结构化结果和旧版文本响应。外层拒绝、取消和无效回复均按失败处理。保留审核原因，停止自动操作，核对实际状态和操作记录。禁止根据无法解析的回执重放电源命令。
 
 ## 如何调用
 

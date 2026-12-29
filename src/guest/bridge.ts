@@ -4,10 +4,18 @@ import {isIPv4} from "node:net";
 import {readFile} from "node:fs/promises";
 import {isAbsolute} from "node:path";
 import {randomUUID} from "node:crypto";
+import {setTimeout as sleep} from "node:timers/promises";
 import {Fault,type Context} from "../common.js";
 import {argv,check,CHUNK,digest,effect,id,integer,sha,verifyResult,type Args,type Profile,type Request} from "./shared.js";
 
 const MAX=1024*1024;
+const MAX_ATTEMPTS=24, TCP_WAIT_MS=3000;
+const transientTcp=new Set(["ECONNREFUSED","ENETUNREACH","EHOSTUNREACH","ENETDOWN","EHOSTDOWN","ETIMEDOUT"]);
+type Readiness={attempts:number;stage:"network"|"tls"|"reply"|"clock"|"ready";lastRetry?:"network"|"clock"};
+// A guest-supplied error code must never qualify as a local TCP failure.
+class TcpPending extends Fault {
+  constructor(){super("BRIDGE_UNAVAILABLE","Bridge TCP endpoint is not reachable")}
+}
 const mutations=new Set(["file.write","file.commit","file.abort","gui.launch","gui.close","command","job.cancel","bridge.maintenance"]);
 const mismatch=()=>new Fault("PROTOCOL_MISMATCH","Invalid guest protocol or correlation ID");
 export function endpoint(p:Profile){
@@ -46,17 +54,22 @@ export function reply(data:Args,op:string,requestId:string){
   }
   return op==="operation"?data.result:verifyResult(op,data.result);
 }
-async function credentials(p:Profile){
+async function credentials(p:Profile,ctx?:Context){
   const {certFile,keyFile}=p;
   if(typeof certFile!=="string"||typeof keyFile!=="string"||!isAbsolute(certFile)||!isAbsolute(keyFile))
     throw new Fault("BRIDGE_CREDENTIALS","Provide local client certificate and key references");
+  const timeout=ctx && AbortSignal.timeout(check(ctx));
+  const signal=timeout && ctx?.signal?AbortSignal.any([timeout,ctx.signal]):timeout;
   try {
-    const [cert,key]=await Promise.all([readFile(certFile),readFile(keyFile)]);
+    const [cert,key]=await Promise.all([readFile(certFile,{signal}),readFile(keyFile,{signal})]);
     return {key,cert};
-  }catch {throw new Fault("BRIDGE_CREDENTIALS","Cannot load client credentials")}
+  }catch {
+    if(ctx)check(ctx);
+    throw new Fault("BRIDGE_CREDENTIALS","Cannot load client credentials");
+  }
 }
 async function tlsCall(p:Profile,pin:string,auth:Awaited<ReturnType<typeof credentials>>,body:Buffer,
-  ctx:Context,op:string,reqId:string){
+  ctx:Context,op:string,reqId:string,readiness?:Readiness){
   const addr=endpoint(p);
   const ms=check(ctx);
   return new Promise<Args>((resolve,reject)=>{
@@ -67,22 +80,35 @@ async function tlsCall(p:Profile,pin:string,auth:Awaited<ReturnType<typeof crede
     // No application bytes can leave before the fingerprint and dates are checked.
     const socket=connect({...addr,...auth,minVersion:"TLSv1.2",maxVersion:"TLSv1.2",rejectUnauthorized:false});
     const timer=setTimeout(()=>end(new Fault("TIMEOUT","Bridge deadline expired")),ms);
+    // A dropped SYN can consume the entire host budget. Only bound TCP establishment,
+    // never turn a slow or rejected TLS handshake into a retry.
+    const tcpTimer=readiness && ms>TCP_WAIT_MS?setTimeout(()=>end(new TcpPending()),TCP_WAIT_MS):undefined;
+    if(readiness)socket.once("connect",()=>{
+      if(settled)return;
+      clearTimeout(tcpTimer);
+      readiness.stage="tls";
+    });
     function stop(){end(new Fault("CANCELLED","Bridge request cancelled"))}
     function end(error?:unknown,result?:Args,known=false){
       if(settled)return;
-      settled=true;clearTimeout(timer);ctx.signal?.removeEventListener("abort",stop);socket.destroy();
+      settled=true;clearTimeout(timer);clearTimeout(tcpTimer);ctx.signal?.removeEventListener("abort",stop);socket.destroy();
       if(error)reject(sent && mutations.has(op) && !known?effect():error);
       else resolve(result!);
     }
     ctx.signal?.addEventListener("abort",stop,{once:true});
     socket.once("secureConnect",()=>{
+      if(settled)return;
       const cert=socket.getPeerCertificate(),now=Date.now();
       if(!cert.raw||sha(cert.raw)!==pin||!(Date.parse(cert.valid_from)<=now&&now<Date.parse(cert.valid_to)))
         return end(new Fault("IDENTITY_CHANGED","Bridge certificate does not match the registered pin or validity interval"));
-      if(ctx.signal?.aborted||Date.now()>=ctx.deadline)return stop();
+      if(ctx.signal?.aborted)return stop();
+      if(Date.now()>=ctx.deadline)return end(new Fault("TIMEOUT","Bridge deadline expired"));
+      if(readiness)readiness.stage="reply";
       sent=true;socket.write(body);
     });
-    socket.on("error",()=>end(new Fault("BRIDGE_UNAVAILABLE","TLS handshake or bridge request failed")));
+    socket.on("error",(err:NodeJS.ErrnoException)=>end(
+      readiness?.stage==="network" && transientTcp.has(err.code??"")?new TcpPending():
+      new Fault("BRIDGE_UNAVAILABLE","TLS handshake or bridge request failed")));
     socket.on("close",()=>end(new Fault("BRIDGE_DISCONNECTED","Incomplete guest response")));
     socket.on("data",(b:Buffer)=>{
       if(settled)return;
@@ -107,30 +133,68 @@ async function tlsCall(p:Profile,pin:string,auth:Awaited<ReturnType<typeof crede
   });
 }
 
+function retryReason(e:unknown,stage:Readiness["stage"]){
+  if(e instanceof TcpPending)return "network";
+  // reply() only accepts a correlated v3 response after the server pin and dates passed.
+  if(stage==="reply" && e instanceof Fault && (e.code==="DEADLINE_INVALID"||e.code==="REQUEST_EXPIRED"))return "clock";
+}
+async function waitForBridge(ctx:Context,state:Readiness,handshake:()=>Promise<Args>){
+  try {
+    for(;;){
+      check(ctx);
+      state.stage="network";
+      state.attempts++;
+      try {
+        const result=await handshake();
+        check(ctx);
+        state.stage="ready";
+        return {...result,readiness:state};
+      }catch(e){
+        const reason=retryReason(e,state.stage);
+        if(!reason)throw e;
+        state.stage=reason;
+        if(state.attempts>=MAX_ATTEMPTS)throw e;
+        state.lastRetry=reason;
+        const delay=Math.min(check(ctx),250*2**(state.attempts-1),5000);
+        try {await sleep(delay,undefined,{signal:ctx.signal})}
+        catch(e){check(ctx);throw e}
+      }
+    }
+  }catch(e){
+    if(e instanceof Fault)e.details.readiness=state;
+    throw e;
+  }
+}
+
 export async function bridgeSession(p:Profile,op:string,a:Args,ctx:Context,files:(request:Request)=>Promise<Args>) {
   check(ctx); endpoint(p);
   const pin=digest(p.serverSha256),sessionId=id(a.sessionId);
   if(op!=="connect" && op!=="disconnect" && (!a.expectedIdentity || typeof a.expectedIdentity!=="string" || !a.expectedIdentity.startsWith(pin+".")))
     throw new Fault("IDENTITY_CHANGED","Session is bound to a different bridge");
-  const auth=await credentials(p);
+  const readiness:Readiness|undefined=op==="connect"&&a.waitForReady===true?{attempts:0,stage:"network"}:undefined;
+  const auth=await credentials(p,readiness?ctx:undefined);
   const operationId=id(a.operationId??randomUUID());
   const request:Request=async (method,args)=>{
     check(ctx);
     const requestId=method==="file.commit"||(method===op&&method!=="file.write")?operationId:randomUUID();
     const body=frame({v:3,id:requestId,op:method,sessionId,args,expiresAt:Math.min(ctx.deadline,Date.now()+110000)});
-    try{return await tlsCall(p,pin,auth,body,ctx,method,requestId)}
+    try{return await tlsCall(p,pin,auth,body,ctx,method,requestId,readiness)}
     catch(e){
       if(e instanceof Fault)throw e;
       throw new Fault("BRIDGE_CREDENTIALS","Cannot initialize authenticated TLS");
     }
   };
   if(op==="connect"){
-    const v=await request(op,{});
-    if(v.version!==3||v.sessionId!==sessionId||!v.bootId||!v.instanceId||!Array.isArray(v.capabilities)||
-      !v.capabilities.every((s:unknown)=>typeof s==="string")||v.maxChunkBytes!==CHUNK||v.maxRequestBytes!==MAX)
-      throw mismatch();
-    if(v.ready!==true)throw new Fault("BRIDGE_NOT_READY","Guest is not ready");
-    return {...v,binding:pin,identity:pin+"."+sha(JSON.stringify([v.instanceId,v.bootId]))};
+    const handshake=async()=>{
+      // Only the host may supply readiness diagnostics, including in single-attempt mode.
+      const {readiness:_guestReadiness,...v}=await request(op,{});
+      if(v.version!==3||v.sessionId!==sessionId||!v.bootId||!v.instanceId||!Array.isArray(v.capabilities)||
+        !v.capabilities.every((s:unknown)=>typeof s==="string")||v.maxChunkBytes!==CHUNK||v.maxRequestBytes!==MAX)
+        throw mismatch();
+      if(v.ready!==true||v.maintenance===true)throw new Fault("BRIDGE_NOT_READY","Guest is not ready");
+      return {...v,binding:pin,identity:pin+"."+sha(JSON.stringify([v.instanceId,v.bootId]))};
+    };
+    return readiness?waitForBridge(ctx,readiness,handshake):handshake();
   }
   if(op==="disconnect")return request(op,{});
   if(op==="files"||op.startsWith("file."))return files(request);

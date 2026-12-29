@@ -27,7 +27,7 @@ function text(file,s){writeFileSync(file,s.replace(/\r?\n/g,"\r\n"));}
 try{
   const compile=join(root,"node_modules","typescript","bin","tsc");
   run(exe,[compile,"-p","tsconfig.json","--outDir",join(stage,"dist")]);
-  put(stage,["package.json","package-lock.json","README.md","docs","examples","scripts/check-package.mjs","tests/stdio.test.mjs"]);
+  put(stage,["package.json","package-lock.json","README.md","docs","examples","scripts/check-package.mjs","scripts/mcp-result.mjs","tests/stdio.test.mjs"]);
   put(src,["package.json","package-lock.json","tsconfig.json","README.md","docs","examples","src","native","scripts","tests","guest",".gitignore"]);
   run(exe,["native/build.mjs"]);
   copyFileSync(join(root,"dist","vix-power.exe"),join(stage,"dist","vix-power.exe"));

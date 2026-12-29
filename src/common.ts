@@ -71,9 +71,16 @@ export async function execFileBounded(exe:string,argv:string[],ctx:Context,optio
       clearTimeout(timer);
       ctx.signal?.removeEventListener("abort",abort);
       if(error){
-        if(child.pid && child.exitCode===null) child.kill("SIGKILL");
+        // Never start a replacement probe until the original one has exited.
+        const live=child.pid&&child.exitCode===null&&child.signalCode===null;
+        if(live){
+          const stop=setTimeout(()=>reject(new Fault("CHILD_EXIT_UNVERIFIED","未能核实本地子进程已停止，禁止自动复查")),1000);
+          child.once("exit",()=>{clearTimeout(stop);reject(error);});
+          child.kill("SIGKILL");
+        }
         child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy();
-        reject(error);return;
+        if(!live)reject(error);
+        return;
       }
       const o=out.finish(),e=err.finish();
       if(writeError) return reject(new Fault("STDIN_FAILED","子进程输入未完整送达"));

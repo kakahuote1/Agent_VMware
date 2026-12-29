@@ -130,6 +130,12 @@ test("W01 W03–W07 W11 real disposable loopback mTLS to C# guest",{
     assert.deepEqual(await readFile(path.join(work,"out.bin")),binary);
     await run("disconnect");
     await assert.rejects(run("file.stat",{path:filename}),{code:"SESSION_EXPIRED"});
+    const fresh=randomUUID();
+    const second=await run("connect",{sessionId:fresh,waitForReady:true});
+    assert.deepEqual(second.readiness,{attempts:1,stage:"ready"});
+    assert.equal(second.instanceId,info.instanceId);
+    assert.equal((await run("file.stat",{sessionId:fresh,path:"workspace:/"})).directory,true);
+    await run("disconnect",{sessionId:fresh});
     p.serverSha256=client.pin;
     await assert.rejects(run("connect"),{code:"IDENTITY_CHANGED"});
   } catch(err){await new Promise(r=>setTimeout(r,200));if(log) t.diagnostic(log); throw err;}

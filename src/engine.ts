@@ -24,9 +24,9 @@ const changedPower=new Set(["power.start","power.stop","power.suspend","power.re
 // Keep the handshake fields needed by verify.ps1, never expose the transport's private identity.
 export function connectionResult(profile:Profile,info:Input) {
   return {ready:true,capabilities:info.capabilities,...(profile.kind==="bridge"?
-    {instanceId:info.instanceId,interactive:info.interactive===true}: {})};
+    {instanceId:info.instanceId,interactive:info.interactive===true,...(info.readiness?{readiness:info.readiness}:{})}: {})};
 }
-const privateErrors=new Set(["TIMEOUT","CANCELLED","PROCESS_ERROR","LEASE_LOST","OUTPUT_ERROR","STDIN_FAILED","INTERNAL","EFFECT_UNVERIFIED","BRIDGE_TIMEOUT","CONNECTION_LOST"]);
+const privateErrors=new Set(["TIMEOUT","CANCELLED","PROCESS_ERROR","CHILD_EXIT_UNVERIFIED","LEASE_LOST","OUTPUT_ERROR","STDIN_FAILED","INTERNAL","EFFECT_UNVERIFIED","BRIDGE_TIMEOUT","CONNECTION_LOST"]);
 const asObj=(value:any):Input=>value && typeof value==="object"&&!Array.isArray(value)?value:{value};
 export class Engine {
   readonly instance=randomUUID();
@@ -170,7 +170,7 @@ export class Engine {
     if(op==="transfer")return this.db.transfer(t,this.client,a.transferId)!;
     const status=async()=>{
       const s=await this.host(c,m,"status",{},ctx);
-      const fresh=this.db.observePower(t,s.powerState);
+      const fresh=this.db.observePower(t,s.powerState,s.evidence?.blocker==="TIMEOUT"&&s.evidence?.listed!==false);
       return {...s,generation:fresh.generation,vmId:m.vmId,frozen:fresh.frozen};
     };
     if(op==="status")return status();
@@ -180,20 +180,26 @@ export class Engine {
       ensure(profile,"GUEST_CHANNEL_REQUIRED","尚未登记客户机通道");
       if(op==="connect"){
         ensure(!a.channel||profile.kind===a.channel,"CHANNEL_MISMATCH","不允许切换通道");
+        ensure(!a.waitForReady||profile.kind==="bridge","UNSUPPORTED","waitForReady 仅用于已配对的 Bridge v3");
         const s=await status();
+        ensure(s.powerState!=="unknown","POWER_UNVERIFIED","尚无可靠的电源证据，请重新检查状态",{powerState:s.powerState,evidence:s.evidence,generation:s.generation});
         ensure(s.generation===a.generation,"STALE_GENERATION","运行状态发生变化");
         ensure(s.powerState==="running","VM_NOT_RUNNING","虚拟机没有运行证据，不会自动开机",{powerState:s.powerState});
         ensure(m.guestBinding||profile.kind==="bridge-v2","PAIRING_REQUIRED","先在本机核对并登记客户机身份");
         const sessionId=randomUUID();
         try{
-          const info=await this.guest(profile,"connect",{sessionId},ctx);
+          const info=await this.guest(profile,"connect",{sessionId,...(a.waitForReady?{waitForReady:true}:{})},ctx);
           if(profile.kind==="bridge-v2")return {upgradeRequired:true,ready:false,reachable:!!info.reachable,capabilities:[]};
           ensure(info.ready!==false&&info.identity&&info.binding===m.guestBinding,"IDENTITY_CHANGED","来宾身份与本机登记不匹配");
           this.assertCurrent(c,m);
           const generation=this.db.openSession(t,this.instance,sessionId,info.identity);
           this.connections.set(sessionId,{profile,vmId:m.vmId,capabilities:info.capabilities??[],expires:Date.now()+900000});
           return {vmId:m.vmId,sessionId,generation,...connectionResult(profile,info)};
-        }catch(e){await this.guest(profile,"disconnect",{sessionId},{deadline:Date.now()+1000}).catch(()=>{});throw e;}
+        }catch(e){
+          if(!ctx.signal?.aborted&&Date.now()<ctx.deadline)
+            await this.guest(profile,"disconnect",{sessionId},{deadline:Math.min(ctx.deadline,Date.now()+1000),signal:ctx.signal}).catch(()=>{});
+          throw e;
+        }
       }
     }
     if(def.session) {
@@ -208,7 +214,7 @@ export class Engine {
       try{
         out=def.route==="host"?await this.host(c,m,op,a,context):await this.guest(profile!,op==="guest.operation"?"operation":op,a,context);
       }catch(e){
-        if(def.session&&["IDENTITY_CHANGED","SESSION_INVALID","GUEST_IDENTITY_CHANGED"].includes(failure(e).code))await this.release(a.sessionId);
+        if(def.session&&["IDENTITY_CHANGED","SESSION_INVALID","SESSION_EXPIRED","GUEST_IDENTITY_CHANGED"].includes(failure(e).code))await this.release(a.sessionId);
         throw e;
       }
       ensure(out?.ok!==false && !out?.timedOut && (out?.exitCode==null||out.exitCode===0),"GUEST_FAILED","后端返回失败",{exitCode:out?.exitCode});

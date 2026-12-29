@@ -207,12 +207,13 @@ function cliLab(t, env = {}, options = {}) {
     if (exe === resolve('dist/vix-power.exe')) {
       assert.deepEqual(args[0], ['--query-local', cmd, f.vmx])
       const powerState = f.state === 'paused' ? 'paused' : 'running'
-      return cliResponse(null, { stdout: JSON.stringify({ powerFlags: powerState === 'paused' ? 520 : 8, powerState }), ...f.vix })
+      const flags = typeof f.vix === 'function' ? f.vix(args[1]) : f.vix
+      return cliResponse(null, { stdout: JSON.stringify({ powerFlags: powerState === 'paused' ? 520 : 8, powerState }), ...flags })
     }
     if (exe !== cmd) return f.runner(exe, ...args)
     f.queries++
     assert.deepEqual(args[0], [f.vmx, 'Power', 'query', '-f', 'json'])
-    return cliResponse(f.cliState ?? states[f.state])
+    return cliResponse(f.cliState ?? states[f.state], f.query?.(args[1]))
   }
   // The constructor is synchronous. Never use the host's real credentials or endpoint in this fixture.
   const original = process.env
@@ -223,6 +224,80 @@ function cliLab(t, env = {}, options = {}) {
   } finally { process.env = original }
   return f
 }
+
+test('V03 vmcli and VIX use separate stage budgets under one deadline', async t => {
+  const f = cliLab(t), outer = ctx({deadline:Date.now()+30000})
+  let first, second
+  f.query = scope => { first = scope.deadline }
+  f.vix = scope => { second = scope.deadline }
+  const result = await f.call('status',{},outer)
+  assert.equal(result.powerState,'running')
+  assert.ok(second >= first + 500 && second <= outer.deadline)
+  assert.ok(f.calls[0].deadline < outer.deadline)
+  assert.equal(result.evidence.attempts,1)
+  assert.equal(result.evidence.firstFailure,undefined)
+})
+
+test('V03 one watchdog timeout takes one fresh complete sample and preserves evidence', async t => {
+  const f = cliLab(t)
+  f.vix = () => f.queries===1 ? {code:124,stdout:''} : {}
+  const result = await f.call('status')
+  assert.equal(result.powerState,'running')
+  assert.equal(result.evidence.attempts,2)
+  assert.equal(result.evidence.firstFailure.stage,'vix')
+  assert.equal(result.evidence.firstFailure.blocker,'TIMEOUT')
+  assert.equal(result.evidence.firstFailure.exitCode,124)
+  assert.equal(result.evidence.blocker,undefined)
+  assert.deepEqual(f.calls.map(c=>c.verb),['list','list'])
+  assert.equal(f.queries,2)
+})
+
+test('V03 repeated probe timeout is bounded, redacted and never falls back to the VM list', async t => {
+  const f = cliLab(t)
+  f.query = () => { throw new Fault('TIMEOUT','hidden argv',{secret:'hidden'}) }
+  const r=await f.call('status')
+  assert.equal(r.powerState,'unknown')
+  assert.equal(r.evidence.listed,true)
+  assert.equal(r.evidence.stage,'vmcli')
+  assert.equal(r.evidence.firstFailure.stage,'vmcli')
+  assert.doesNotMatch(JSON.stringify(r),/hidden|secret/)
+  assert.equal(f.queries,2)
+  const short=await f.call('status',{},ctx({deadline:Date.now()+500}))
+  assert.equal(short.evidence.attempts,1)
+  await assert.rejects(f.call('power.suspend'),fault('POWER_PRECONDITION'))
+  assert.equal(f.queries,4)
+  assert.ok(f.calls.every(c=>c.verb==='list'))
+})
+
+test('V03 vmrun timeout rechecks identity, cancellation and fresh list before a second probe', async t => {
+  const f=cliLab(t)
+  f.outputs.list=()=>{if(f.calls.length===1)throw new Fault('TIMEOUT','slow');return 'Total running VMs: 1\n'+f.vmx}
+  const ok=await f.call('status')
+  assert.equal(ok.powerState,'running')
+  assert.equal(ok.evidence.firstFailure.stage,'vmrun.list')
+  const controller=new AbortController()
+  f.outputs.list=()=>{controller.abort();throw new Fault('TIMEOUT','slow')}
+  await assert.rejects(f.call('status',{},ctx({signal:controller.signal})),fault('CANCELLED'))
+  f.outputs.list=()=>{writeFileSync(f.vmx,basic.replace('55 55','55 54'));throw new Fault('TIMEOUT','slow')}
+  await assert.rejects(f.call('status'),fault('IDENTITY_CHANGED'))
+  assert.equal(f.calls.length,4)
+  assert.equal(f.queries,1)
+})
+
+test('V03 hard failures, conflicting evidence and untrusted VIX output never trigger retries', async t=>{
+  const f=cliLab(t)
+  f.vix={code:3,stderr:'failure'}
+  const fail=await f.call('status')
+  assert.equal(fail.evidence.stage,'vix')
+  assert.equal(fail.evidence.exitCode,3)
+  assert.equal(fail.evidence.attempts,1)
+  f.cliState='off'
+  assert.equal((await f.call('status')).evidence.blocker,'POWER_CONFLICT')
+  f.outputs.list='Total running VMs: 1\n'
+  assert.equal((await f.call('status')).evidence.blocker,'RUNNING_LIST_INCOMPLETE')
+  assert.equal(f.calls.length,3)
+  assert.equal(f.queries,2)
+})
 
 test('V03 vmcli cannot override explicit REST or an injected provider, even after validation fails', async t => {
   for (const env of [{ AGENT_VMWARE_REST_URL: 'http://127.0.0.1' }, { AGENT_VMWARE_REST_AUTH: '' }]) {
@@ -539,6 +614,18 @@ test('V11 operation budget shared, IP timeout keeps verified start distinct and 
   assert.deepEqual((await f.call('connection')).addresses, ['192.0.2.4', '2001:db8::1'])
   f.outputs.checkToolsState = 'running'
   assert.equal((await f.call('tools')).ready, true)
+})
+
+test('V11 resume never cold-boots an off, unlisted or unverifiable VM', async t => {
+  const f=lab(t)
+  f.state='powered_off'
+  const args={resume:true,acknowledgeNotListed:true}
+  await assert.rejects(f.call('power.start',args),fault('RESUME_PRECONDITION'))
+  await assert.rejects(f.trusted('power.start',args),fault('RESUME_PRECONDITION'))
+  f.state='suspended'
+  f.config('checkpoint.vmState = "test.vmss"')
+  await assert.rejects(f.trusted('power.start',args),fault('RESUME_PRECONDITION'))
+  assert.ok(f.calls.every(c=>c.verb==='list'))
 })
 
 test('V11 suspended resume is explicit, suspend postcondition requires reference and local checkpoint', async t => {
