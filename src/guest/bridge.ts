@@ -16,7 +16,7 @@ type Readiness={attempts:number;stage:"network"|"tls"|"reply"|"clock"|"ready";la
 class TcpPending extends Fault {
   constructor(){super("BRIDGE_UNAVAILABLE","Bridge TCP endpoint is not reachable")}
 }
-const mutations=new Set(["file.write","file.commit","file.abort","gui.launch","gui.close","command","job.cancel","bridge.maintenance"]);
+const mutations=new Set(["file.write","file.commit","file.abort","gui.launch","gui.close","command","job.start","job.cancel","desktop.act","bridge.maintenance"]);
 const mismatch=()=>new Fault("PROTOCOL_MISMATCH","Invalid guest protocol or correlation ID");
 export function endpoint(p:Profile){
   const {host}=p;
@@ -200,15 +200,22 @@ export async function bridgeSession(p:Profile,op:string,a:Args,ctx:Context,files
   if(op==="files"||op.startsWith("file."))return files(request);
   let payload:Args;
   switch(op){
-    case "command":
+    case "command":case "job.start":
       if(!["utf-8","gbk","oem"].includes(a.encoding??"utf-8"))throw new Fault("INVALID_ENCODING","Unsupported command encoding");
-      payload={...argv(a),encoding:a.encoding??"utf-8"};break;
+      payload={...argv(a),encoding:a.encoding??"utf-8"};
+      if(op==="job.start")payload.durationMs=integer(a.durationMs??60000,1000,1800000);
+      break;
     case "gui.launch":
       if(typeof a.app!=="string"||!a.app||a.app.length>128)throw new Fault("INVALID_ARGUMENT","Application alias required");
       payload={app:a.app};break;
     case "gui.close":payload={launchId:id(a.launchId)};break;
     case "gui":payload=a.launchId===undefined?{}:{launchId:id(a.launchId)};break;
-    case "job.cancel":case "operation":payload={operationId:id(a.targetOperationId)};break;
+    case "desktop.observe":case "desktop.capture":payload={launchId:id(a.launchId)};break;
+    case "desktop.act":
+      payload={launchId:id(a.launchId),revision:digest(a.revision),actionType:a.actionType};
+      for(const k of ["nodeId","text","key","x","y","toX","toY","delta"])if(a[k]!==undefined)payload[k]=a[k];
+      break;
+    case "job.cancel":case "job.status":case "operation":payload={operationId:id(a.targetOperationId)};break;
     case "bridge.maintenance":payload={seconds:integer(a.seconds,1,3600)};break;
     default:throw new Fault("UNSUPPORTED","Unknown bridge operation");
   }

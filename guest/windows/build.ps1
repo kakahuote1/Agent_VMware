@@ -22,10 +22,10 @@ if (Test-Path -LiteralPath $destination) {
 }
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (!(Test-Path -LiteralPath $compiler -PathType Leaf)) { throw 'Requires the 64-bit .NET Framework 4.8 C# compiler.' }
-$sources = 'Common.cs','Workspace.cs','Commands.cs','Backend.cs','Interactive.cs','Bridge.cs' |
+$sources = 'Common.cs','Workspace.cs','Commands.cs','Jobs.cs','Backend.cs','Interactive.cs','Desktop.cs','WindowDesktop.cs','Bridge.cs' |
     ForEach-Object { Join-Path $PSScriptRoot $_ }
-$files = @('install.ps1','watchdog.ps1','verify.ps1','config.example.json','README.md')
-if (!$CoreOnly) { $files += 'interactive.ps1' }
+$files = @('install.ps1','watchdog.ps1','verify.ps1','config.example.json','programs.example.json','README.md')
+if (!$CoreOnly) { $files += 'interactive.ps1','update.ps1','upgrade-policy.ps1' }
 foreach ($name in @($sources) + @($files | ForEach-Object { Join-Path $PSScriptRoot $_ })) {
     if (!(Test-Path -LiteralPath $name -PathType Leaf)) { throw "Missing input $name" }
 }
@@ -38,6 +38,8 @@ try {
     $env:TMP = $temp.FullName
     $exe = Join-Path $destination 'AgentVMware.Bridge.exe'
     $options = @('/nologo','/codepage:65001','/utf8output','/optimize+','/warnaserror+','/target:exe','/r:System.Web.Extensions.dll',"/out:$exe")
+    $wpf = Join-Path (Split-Path -LiteralPath $compiler) 'WPF'
+    $options += @('/r:System.Drawing.dll','/r:System.Security.dll',"/lib:$wpf",'/r:WindowsBase.dll','/r:UIAutomationClient.dll','/r:UIAutomationTypes.dll')
     if ($CoreOnly) { $options += '/define:CORE_ONLY' }
     & $compiler $options $sources
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Guest compiler failed.' }
@@ -46,7 +48,7 @@ try {
         $hash = Get-BridgeFileDigest (Join-Path $destination $name)
         [ordered]@{name=$name; sha256=$hash}
     }
-    $manifest = [ordered]@{version='1.0.1'; protocol=3; interactiveLauncher=(!$CoreOnly); files=@($entries)}
+    $manifest = [ordered]@{version='1.1.0'; protocol=3; interactiveLauncher=(!$CoreOnly); files=@($entries)}
     [IO.File]::WriteAllText((Join-Path $destination 'manifest.json'), ($manifest | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
 } finally {
     $env:TEMP=$originalTemp

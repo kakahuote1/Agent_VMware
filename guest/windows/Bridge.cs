@@ -13,8 +13,8 @@ using System.Security.Principal;
 using System.Threading;
 using Map = System.Collections.Generic.Dictionary<string,object>;
 
-[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.1.0.0")]
 
 namespace AgentVMware {
     internal sealed partial class Bridge {
@@ -45,6 +45,10 @@ namespace AgentVMware {
             }
             throw new Rejected("SERVER_CERT_MISSING");
         }
+        internal static void CheckPlatform(bool x64,Version os,int release) {
+            Wire.Require(x64 && os>=new Version(6,1,7601),"WINDOWS_7_SP1_X64_REQUIRED");
+            Wire.Require(release>=528040,"DOTNET_48_REQUIRED");
+        }
         internal static void ValidateOffline(Map cfg,string configFile) {
             Wire.Require(Wire.Num(cfg,"version",3)==3,"PROTOCOL_MISMATCH");
             string root=Wire.Text(cfg,"workspace"),state=Wire.Text(cfg,"state");
@@ -64,9 +68,12 @@ namespace AgentVMware {
                 foreach(string key in config.Keys) {
                     if(table=="apps") {
                         Wire.ValidId(key);
-                        Wire.Flag(Wire.Object(config,key),"allowForeground");
+                        Map app=Wire.Object(config,key);
+                        bool foreground=Wire.Flag(app,"allowForeground");
+                        Wire.Require(!Wire.Flag(app,"allowDesktop")||foreground,"FOREGROUND_APPROVAL_REQUIRED");
+                        Wire.Require(!app.ContainsKey("argumentSets"),"INVALID_ARGUMENT");
                     }
-                    string exe=Commands.Resolve(config,key,Wire.Strings(Wire.Object(config,key),"args"));
+                    string exe=Commands.CheckedPath(Wire.Object(config,key));
                     Wire.Require(!inside(exe,root)&&!inside(exe,state),"PROGRAM_INVALID");
                 }
             }
@@ -103,7 +110,7 @@ namespace AgentVMware {
                 Wire.Require(trusted(sid),"UNSAFE_ACL");
             }
         }
-        Bridge(Map cfg) {
+        Bridge(Map cfg,bool staging) {
             config=cfg;
             port=(int)Wire.Num(cfg,"port",65535);
             state=Wire.Text(cfg,"state");
@@ -114,7 +121,7 @@ namespace AgentVMware {
             int matches=NetworkInterface.GetAllNetworkInterfaces().Count(n=>n.OperationalStatus==OperationalStatus.Up &&
                 n.GetIPProperties().UnicastAddresses.Any(a=>a.Address.Equals(address)));
             Wire.Require(matches==1,"ADAPTER_AMBIGUOUS");
-            Wire.Require(!IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any(x=>
+            Wire.Require(staging || !IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any(x=>
                 x.Port==port&&(x.Address.Equals(address)||x.Address.Equals(IPAddress.Any))),"PORT_BUSY");
             certificate=ServerCert(Wire.HashField(cfg,"serverSha256"));
         }
@@ -168,7 +175,9 @@ namespace AgentVMware {
         }
         internal static int Main(string[] args) {
             try {
-                Wire.Require(args.Length==2 && (args[0]=="check"||args[0]=="serve"||args[0]=="gui"),"EXPECTED_MODE_CONFIG");
+                CheckPlatform(Environment.Is64BitProcess,Environment.OSVersion.Version,Convert.ToInt32(
+                    Microsoft.Win32.Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full","Release",0)));
+                Wire.Require(args.Length==2 && (args[0]=="check"||args[0]=="check-update"||args[0]=="serve"||args[0]=="gui"),"EXPECTED_MODE_CONFIG");
                 var identity=WindowsIdentity.GetCurrent();
                 Wire.Require(!identity.IsSystem && !new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator),"STANDARD_ACCOUNT_REQUIRED");
                 string path=Path.GetFullPath(args[1]);
@@ -182,8 +191,9 @@ namespace AgentVMware {
                 RequirePrivate(AppDomain.CurrentDomain.BaseDirectory,false);
                 if(args[0]=="gui") new Interactive(Wire.Text(cfg,"state"),Wire.Object(cfg,"apps")).Run();
                 else {
-                    var host=new Bridge(cfg);
+                    var host=new Bridge(cfg,args[0]=="check-update");
                     if(args[0]=="serve") host.Run();
+                    else if(args[0]=="check-update") Console.WriteLine("Update preflight passed. Port, listener and peer not tested.");
                     else Console.WriteLine("Preflight passed. Listener and peer not tested.");
                 }
                 return 0;

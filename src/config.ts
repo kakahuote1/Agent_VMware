@@ -8,11 +8,12 @@ import {Fault,ensure,digest} from "./common.js";
 export const id=z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/).refine(v=>!["constructor","prototype","__proto__"].includes(v));
 export const label=z.string().trim().min(1).max(120).regex(/^[^\x00-\x1f\x7f]+$/);
 const absolute=z.string().min(1).max(3000).refine(s=>path.isAbsolute(s)&&!s.startsWith("\\\\")&&!s.startsWith("//")&&!s.includes("\0"));
-export const rights=["inspect","power","snapshot","connect","read","write","command","gui","maintenance"] as const;
+export const rights=["inspect","power","snapshot","connect","read","write","command","gui","maintenance","desktop","manage","jobs"] as const;
 export type Right=typeof rights[number];
 const profile=z.strictObject({
   kind:z.enum(["ssh","bridge","bridge-v2"]),workspace:z.string().min(1).max(2048),hostRoot:absolute,
   alias:id.optional(),sshConfig:absolute.optional(),knownHosts:absolute.optional(),
+  xvfbPath:z.string().max(1024).regex(/^\/(?:[A-Za-z0-9_.-]+\/)+Xvfb$/).refine(p=>!p.split("/").some(s=>s==="."||s==="..")).optional(),
   host:z.string().max(100).optional(),port:z.number().int().min(1).max(65535).optional(),
   serverSha256:z.string().regex(/^[a-f0-9]{64}$/i).optional(),certFile:absolute.optional(),keyFile:absolute.optional(),
   maxTransferBytes:z.number().int().min(1).max(2**40).optional()
@@ -24,6 +25,7 @@ const machine=z.strictObject({
 export type Machine=z.infer<typeof machine>;
 export const schema=z.strictObject({
   schemaVersion:z.literal(1),
+  fleet:z.strictObject({root:absolute,clients:z.array(id).min(1).max(64)}).optional(),
   vmrun:absolute,vmcli:absolute.refine(v=>path.basename(v).toLowerCase()==="vmcli.exe").optional(),profiles:z.record(id,profile),machines:z.array(machine).max(256)
 });
 export type Config=z.infer<typeof schema>;
@@ -34,6 +36,7 @@ export function validate(raw:unknown):Config {
   const cfg=parsed.data;
   const seen=new Set<string>(),profiles=new Set<string>();
   for(const m of cfg.machines){
+    ensure(m.vmId.toLowerCase()!=="_fleet","CONFIG_INVALID","_fleet 为管理入口保留");
     const keys=["id:"+m.vmId,"alias:"+m.alias.toLowerCase(),"uuid:"+m.uuid,"path:"+normalize(m.vmx)];
     for(const key of keys){ensure(!seen.has(key),"VM_AMBIGUOUS","登记中存在重复别名、路径或身份");seen.add(key);}
     ensure(m.vmx.toLowerCase().endsWith(".vmx"),"VM_INVALID","只接受本地 VMX 文件");
@@ -53,7 +56,8 @@ export function baseConfig():Config {
   return {schemaVersion:1,vmrun:paths.find(p=>existsSync(p))??paths[0],profiles:{},machines:[]};
 }
 export function machineDigest(c:Config,m:Machine){
-  return digest({vmrun:c.vmrun,vmcli:c.vmcli,m,profile:m.profile?c.profiles[m.profile]:null});
+  return digest({vmrun:c.vmrun,vmcli:c.vmcli,m,profile:m.profile?c.profiles[m.profile]:null,
+    fleet:m.vmId==="_fleet"||Object.values(m.grants).some(v=>v.includes("manage"))?c.fleet:undefined});
 }
 export class LocalConfig {
   readonly root:string;

@@ -3,6 +3,8 @@ import {createHash} from "node:crypto";
 import {isAbsolute,join,posix} from "node:path";
 import {Fault,execFileBounded,type Context} from "../common.js";
 import {Sftp} from "./sftp.js";
+import {linuxDesktop,probeLinuxDesktop} from "./linux-desktop.js";
+import {linuxJobs,closeLinuxJobs} from "./linux-jobs.js";
 import {childEnvironment} from "./shared.js";
 import {CHUNK,argv,bytes,check,digest,effect,id,integer,segments,sha,verifyResult,workspacePath,type Args,type Profile,type Request} from "./shared.js";
 
@@ -152,6 +154,7 @@ function drop(key:string,entry:Lease){
   clearTimeout(entry.timer);entry.client.close();if(pool.get(key)===entry)pool.delete(key);
 }
 export function closeSSH(){
+  closeLinuxJobs();
   for(const [key,v] of pool) drop(key,v);
 }
 export async function sshSession(p:Profile,op:string,a:Args,ctx:Context,files:(request:Request)=>Promise<Args>){
@@ -160,9 +163,9 @@ export async function sshSession(p:Profile,op:string,a:Args,ctx:Context,files:(r
   let entry=pool.get(key);
   if(op==="disconnect"){
     if(entry)drop(key,entry);
-    return {disconnected:true};
+    return linuxJobs("disconnect",a,ctx);
   }
-  if(op==="job.cancel"||op==="operation")throw new Fault("JOB_RECEIPT_UNAVAILABLE","Ordinary SSH cannot verify a remote job state");
+  if((op==="job.cancel"&&!a.expectedIdentity)||op==="operation")throw new Fault("JOB_RECEIPT_UNAVAILABLE","Ordinary SSH cannot verify a remote job state");
   if(entry?.busy)throw new Fault("SESSION_BUSY","One SFTP operation at a time per session");
   const start=Date.now(),cold=!entry||entry.client.ended;
   check(ctx);
@@ -181,13 +184,21 @@ export async function sshSession(p:Profile,op:string,a:Args,ctx:Context,files:(r
     if(cold)await s.init(ctx);
     const {machine,boot}=await readIdentity(s,ctx);
     const identity=sha(JSON.stringify(["linux",p.alias,machine,boot]));
+    const run=(program:string,argv:string[],context:Context,options?:{cwd?:string;maxBytes?:number})=>
+      command(p,{program,argv,maxBytes:options?.maxBytes??65536,cwd:options?.cwd},context,machine,boot);
     if(a.expectedIdentity!==undefined&&a.expectedIdentity!==identity)throw new Fault("IDENTITY_CHANGED","Guest identity changed");
     if(op==="connect"){
       if(!(await inspect(s,ctx,linuxPath(p,"workspace:/",true)))?.directory)throw new Fault("WORKSPACE_REQUIRED","Workspace unavailable");
-      return {identity,binding:sha(JSON.stringify(["linux",machine])),capabilities,sessionId:a.sessionId,ready:true,protocol:"sftp-v3",maxChunkBytes:CHUNK,handshakeMs:Date.now()-start};
+      const desktop=a.enableDesktop?await probeLinuxDesktop(ctx,run,p.xvfbPath):undefined;
+      return {identity,binding:sha(JSON.stringify(["linux",machine])),desktop,
+        capabilities:[...capabilities,...(desktop?.capabilities??[]),...(a.enableJobs?["job.start","job.status","job.cancel"]:[])],
+        sessionId:a.sessionId,ready:true,protocol:"sftp-v3",maxChunkBytes:CHUNK,handshakeMs:Date.now()-start};
     }
     if(a.expectedIdentity!==identity)throw new Fault("IDENTITY_REQUIRED","Verified session required");
-    const value=op==="command" ? await command(p,a,ctx,machine,boot) : await files(sshFiles(s,p,ctx,identity));
+    const value=op==="command" ? await command(p,a,ctx,machine,boot) :
+      op.startsWith("job.")?await linuxJobs(op,a,ctx,run):
+      op.startsWith("gui")||op.startsWith("desktop.")?await linuxDesktop(op,a,ctx,run,p.xvfbPath):
+      await files(sshFiles(s,p,ctx,identity));
     if(op==="command")lease.handshakes++;
     return {...value,transport:{reused:!cold,handshakes:lease.handshakes,requests:++lease.count,elapsedMs:Date.now()-start}};
   }catch(e){

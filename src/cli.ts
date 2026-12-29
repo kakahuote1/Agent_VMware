@@ -15,7 +15,7 @@ import {serve,VERSION} from "./protocol.js";
 const parsed=parseArgs({allowPositionals:true,options:{
   home:{type:"string"},client:{type:"string"},vm:{type:"string"},vmx:{type:"string"},vmrun:{type:"string"},vmcli:{type:"string"},
   alias:{type:"string"},profile:{type:"string"},file:{type:"string"},rights:{type:"string"},id:{type:"string"},
-  "check-guest":{type:"boolean"},note:{type:"string"},protect:{type:"string"}
+  "check-guest":{type:"boolean"},note:{type:"string"},protect:{type:"string"},root:{type:"string"},clients:{type:"string"}
 }});
 const v=parsed.values,command=parsed.positionals[0]??"serve";
 const print=(value:any)=>process.stdout.write(JSON.stringify(value,null,2)+"\n");
@@ -38,6 +38,7 @@ async function main(){
       "enroll --vmx file.vmx --alias name [--id vm-id] [--profile name] [--protect comma-list]",
       "grant --vm vm-id --client client --rights inspect,connect,read","pair --vm vm-id",
       "doctor [--vm vm-id] [--check-guest]","approve --id approvalId","review --vm vm-id --id operationId --note evidence",
+      "fleet-init --root existing-directory --clients client[,client]","provision --id new-vm --client client [--root existing-directory]",
       "remove --vm vm-id","export-schema"]});return;
   }
   if(command==="export-schema"){
@@ -47,7 +48,7 @@ async function main(){
   const original=local.load(),c=structuredClone(original);
   const db=new State(path.join(local.root,"state.db"));
   const client=v.client??"local";
-  const engine=new Engine({load:()=>local.load()},db,client);
+  const engine=new Engine({load:()=>local.load(),replace:(prev,next)=>local.replace(prev,next)},db,client);
   let done=false,started=false;
   const cleanup=async()=>{
     if(done)return;done=true;
@@ -71,6 +72,41 @@ async function main(){
   try{
     switch(command){
       case "serve":await serve(engine,cleanup);started=true;return;
+      case "fleet-init":
+      case "provision":{
+        const install=command==="provision";
+        if(!install||v.root){
+          const root=required(v.root,"root");
+          const {paths,checked}=await import("./workstation/fleet-files.js");
+          paths(root,"probe");await checked(root,"dir");
+          const clients=install?[client]:required(v.clients,"clients").split(",");
+          if(install&&c.fleet)ensure(c.fleet.root===root&&c.fleet.clients.includes(client),"CONFLICT","请用 fleet-init 单独调整管理目录或权限");
+          else {
+            c.fleet={root,clients};
+            if(!c.vmcli){
+              const probe=path.join(path.dirname(c.vmrun),"vmcli.exe");
+              if(await stat(probe).then(s=>s.isFile(),()=>false))c.vmcli=probe;
+            }
+            validate(c);
+            print({root,clients,vmcli:c.vmcli,newMachines:"inspect,power,snapshot,manage",installedGuest:"connect,read,write,command,jobs"});
+            await confirm("确认专用目录及新机长期授权",clients.join(","));
+            save();
+          }
+        }
+        if(!install){print({configured:true});return;}
+        const vmId="_fleet",newId=required(v.id,"id");
+        const {generation}=await engine.invoke("inspect",{kind:"fleet",vmId});
+        const args={vmId,generation,action:"vm.install",template:"alpine-virt-3.23.4",newId,requestId:randomUUID(),timeoutMs:600000};
+        try{print(await engine.invoke("run",args));}
+        catch(e){
+          if(!(e instanceof Fault&&e.code==="APPROVAL_REQUIRED"))throw e;
+          const approvalId=e.details.approvalId;
+          print(db.approval(approvalId));
+          await confirm("确认下载固定镜像、创建新机并启动，自动配对普通 SSH 用户",newId);
+          db.grant(approvalId);print(await engine.invoke("run",{...args,approvalId}));
+        }
+        return;
+      }
       case "init":{
         if(v.vmrun)c.vmrun=await realpath(v.vmrun);
         ensure(path.basename(c.vmrun).toLowerCase()==="vmrun.exe"&&(await stat(c.vmrun)).isFile(),"VMRUN_MISSING","找不到 vmrun.exe");
@@ -126,7 +162,7 @@ async function main(){
         db.grant(req.id);print({granted:true,expires:req.expires});return;
       }
       case "review":{
-        const m=find(),op=required(v.id,"id");
+        const m=v.vm==="_fleet"?{alias:"Fleet",vmId:"_fleet"}:find(),op=required(v.id,"id");
         print({vmId:m.vmId,alias:m.alias,unknown:db.target(m.vmId)?.frozen});
         await confirm("确认已独立核实操作结果、无未完成变更并解除冻结",op);
         db.recovery(m.vmId,op,required(v.note,"note"));print({reviewed:op});return;

@@ -81,7 +81,7 @@ export function effect() {
 }
 export function verifyResult(op:string,v:Args) {
   if(!v || typeof v!=="object" || Array.isArray(v)) throw new Fault("PROTOCOL_ERROR","Missing guest result");
-  if(v.timedOut || v.drainTimeout || v.drainTimedOut) throw effect();
+  if((op!=="job.status" && v.timedOut) || v.drainTimeout || v.drainTimedOut) throw effect();
   if(v.ok===false || (op==="command" && v.exitCode!==0)) {
     if(op==="command" && !Number.isInteger(v.exitCode)) throw effect();
     throw new Fault("GUEST_FAILED","Guest operation failed",{exitCode:v.exitCode,truncated:!!v.truncated});

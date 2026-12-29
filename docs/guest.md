@@ -53,7 +53,8 @@ Windows 路径的实际根目录由客户机端确定，见 [Windows 客户机](
 - `connect` 返回当前通道的能力清单和会话标识。SSH 文件操作按会话复用经过认证的 SFTP 连接，每进程最多保留八条，每条同时只执行一个任务。闲置 20 秒释放物理连接，在授权会话仍有效时可按需重建。重建后先重新校验身份。命令独立建立 SSH 执行通道，每次都在来宾侧重新核对机器和启动标识。
 - `command` 接收 `program`、`argv`、`cwd` 和 `maxBytes`。Linux 参数按独立字符串传入，标准输出与错误输出分别最多预览 65536 字节，返回实际总字节数和 `truncated`。Windows 只允许客户机清单中明确配置的程序与参数组合。Linux 使用 UTF-8，Windows 还可选择 gbk 或 oem。
 - `guest.operation` 可查询 Bridge 的已跟踪操作，返回 `receipt`。客户机命令退出码非零会按失败处理。超时、回执不完整或丢失时，若无法确认远端状态则报告 `EFFECT_UNVERIFIED`，不会自动重放。普通 SSH 没有可验证的远端取消或历史回执，不能把断开传输解释为远端程序已经结束。
-- `gui.launch` 与 `gui.close` 仅针对同一授权的 Windows 交互会话。启动可能影响客户机焦点，必须单独授权。关闭使用启动回执的 launchId。它不允许接管其他程序窗口。`disconnect` 释放会话，不关机。
+- `gui.launch` 和 `gui.close` 限当前连接新建的应用窗口。启动可能影响来宾焦点，须单独审批。关闭时使用启动回执的 launchId。`disconnect` 释放会话，保留机器电源状态。有关窗口采集及输入，请参阅 [Windows 桥](windows.md) 和 [Linux 编辑器](linux-desktop.md)。
+- `job.start` 需要 command 和 jobs 授权及单次审批。用同一会话执行 `inspect(kind="job.status",targetOperationId=jobId)` 查询实际结果。启动回执只确认已提交。取消需要另行审批。Linux 失联语义见 [SSH 后台任务](linux-jobs.md)。
 
 ## 文件传输约定
 

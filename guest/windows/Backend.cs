@@ -10,6 +10,7 @@ namespace AgentVMware {
         sealed class Session {
             internal string Client;
             internal long Expires;
+            internal readonly string LiveOwner=Guid.NewGuid().ToString("N");
         }
         readonly string state, instanceId, bootId, maintenance, receipts;
         readonly Workspace workspace;
@@ -62,13 +63,17 @@ namespace AgentVMware {
                 Session old;
                 Wire.Require(!sessions.TryGetValue(sid,out old)||old.Client==client,"SESSION_CONFLICT");
                 Wire.Require(sessions.Count<128,"BUSY");
-                sessions[sid]=new Session {Client=client,Expires=Wire.Now+900000};
+                Session session=old??new Session {Client=client};
+                session.Expires=Wire.Now+900000;
+                sessions[sid]=session;
             }
             var caps=new List<string>{"files","file.stat","file.read","file.write","file.pending","file.commit",
                 "file.abort","file.upload","file.download","operation","disconnect"};
-            if(programs.Count>0) {caps.Add("command");caps.Add("job.cancel");}
-            bool interactive=gui.Ready;
+            if(programs.Count>0) caps.AddRange(new[]{"command","job.start","job.status","job.cancel"});
+            bool interactive=!admin && gui.Ready;
+            bool capture=interactive && gui.DesktopReady;
             if (interactive) {caps.Add("gui");caps.Add("gui.launch");caps.Add("gui.close");}
+            if (capture) caps.AddRange(new[]{"desktop.observe","desktop.capture","desktop.act"});
             if (admin) {
                 caps.Clear();
                 caps.AddRange(new[]{"bridge.maintenance","operation","disconnect"});
@@ -76,24 +81,30 @@ namespace AgentVMware {
             }
             return new {version=3,instanceId=instanceId,bootId=bootId,sessionId=sid,
                 capabilities=caps,maxChunkBytes=Wire.Chunk,maxRequestBytes=Wire.MaxFrame,
-                interactive=interactive,ready=!Paused,maintenance=Paused,capture=false};
+                interactive=interactive,ready=!Paused,maintenance=Paused,capture=capture};
         }
-        object Execute(string owner,string id,string op,Map a,long until,bool admin) {
+        object Execute(string owner,string id,string op,Map a,long until,bool admin,string liveOwner) {
             Wire.Budget(until);
-            if(op=="command") return commands.Run(programs,workspace,a,Token(owner,id),until);
-            if(op=="job.cancel") return commands.Cancel(Token(owner,Wire.Id(a,"operationId")));
+            if(op=="command") return commands.Run(programs,workspace,a,Token(liveOwner,id),until);
+            if(op=="job.start") return commands.Begin(programs,workspace,a,Token(liveOwner,id),id,until);
+            if(op=="job.status"||op=="job.cancel") {
+                string target=Wire.Id(a,"operationId");
+                Wire.Require(a.Count==1);
+                string token=Token(liveOwner,target);
+                return op=="job.status"?commands.Status(token):commands.Cancel(token,target,until);
+            }
             if(op=="bridge.maintenance") {
                 Wire.Require(admin,"ADMIN_REQUIRED");
                 long seconds=Wire.Num(a,"seconds",3600);
                 Wire.Require(seconds>0);
                 lock(modeGate) {
-                    Wire.Require(active==1,"BUSY");
+                    Wire.Require(active==1 && !commands.Active,"BUSY");
                     var marker=new {maintenance=true,until=Wire.Now+seconds*1000};
                     Wire.Publish(maintenance,marker,true);
                     return marker;
                 }
             }
-            if(op=="gui"||op=="gui.launch"||op=="gui.close") return gui.Request(owner,id,op,a,until);
+            if(op=="gui"||op=="gui.launch"||op=="gui.close"||Desktop.Supports(op)) return gui.Request(liveOwner,id,op,a,until);
             if(op=="files"||op=="file.stat"||op=="file.read"||op=="file.write"||
                op=="file.commit"||op=="file.pending"||op=="file.abort") {
                 object result=workspace.Handle(op,a,owner,until);
@@ -116,7 +127,7 @@ namespace AgentVMware {
             data["replayed"]=true;
             return data;
         }
-        object Tracked(string owner,string id,string op,Map a,long until,bool admin) {
+        object Tracked(string owner,string id,string op,Map a,long until,bool admin,string liveOwner) {
             string path=Path.Combine(receipts,Token(owner,id)+".json");
             string hash=Wire.Key(op+"\n"+Wire.Json(a));
             lock(receiptGate) {
@@ -128,14 +139,15 @@ namespace AgentVMware {
                 Wire.Publish(path,new {requestHash=hash,phase="dispatching",at=Wire.Now},false);
             }
             object result;
-            try { result=Execute(owner,id,op,a,until,admin); }
+            try { result=Execute(owner,id,op,a,until,admin,liveOwner); }
             catch(Exception ex) {
                 var err=ex as Rejected ?? new Rejected("EFFECT_UNVERIFIED");
                 string phase=err.Code=="EFFECT_UNVERIFIED"?"unknown":"failed";
                 Wire.Publish(path,new {requestHash=hash,phase=phase,ok=false,code=err.Code,result=Metadata(op,err.Result),at=Wire.Now},true);
                 throw err;
             }
-            Wire.Publish(path,new {requestHash=hash,phase="verified",ok=true,result=Metadata(op,result),at=Wire.Now},true);
+            bool dispatched=op=="job.start" || (op=="desktop.act" && !Wire.Flag(Wire.Parse(Wire.Json(result)),"verified"));
+            Wire.Publish(path,new {requestHash=hash,phase=dispatched?"dispatched":"verified",ok=true,result=Metadata(op,result),at=Wire.Now},true);
             return result;
         }
         internal object Handle(Map req,string client,bool admin) {
@@ -147,11 +159,12 @@ namespace AgentVMware {
                 long until=Wire.Num(req,"expiresAt",long.MaxValue);
                 Map args=Wire.Object(req,"args");
                 bool file=op=="files"||op.StartsWith("file.",StringComparison.Ordinal);
-                bool interactive=op=="gui"||op.StartsWith("gui.",StringComparison.Ordinal);
+                bool interactive=op=="gui"||op.StartsWith("gui.",StringComparison.Ordinal)||Desktop.Supports(op);
                 var quota=file ? transfers : interactive ? desktop : op=="command" ? processes : control;
                 Wire.Require(quota.Wait(0),"BUSY");
                 try {
                     if(op=="connect") return Wire.Reply(id,Connect(client,admin,sid));
+                    string liveOwner;
                     lock(sessions) {
                         Session session;
                         Wire.Require(sessions.TryGetValue(sid,out session)&&session.Client==client&&session.Expires>Wire.Now,"SESSION_EXPIRED");
@@ -160,6 +173,7 @@ namespace AgentVMware {
                             return Wire.Reply(id,new {disconnected=true});
                         }
                         session.Expires=Wire.Now+900000;
+                        liveOwner=session.LiveOwner;
                     }
                     string owner=Wire.Key(client+"\n"+sid);
                     if (op=="operation") {
@@ -176,8 +190,8 @@ namespace AgentVMware {
                     }
                     try {
                         bool change=op=="command"||op=="file.write"||op=="file.commit"||op=="file.abort"||
-                            op=="gui.launch"||op=="gui.close"||op=="bridge.maintenance"||op=="job.cancel";
-                        return Wire.Reply(id,change ? Tracked(owner,id,op,args,until,admin) : Execute(owner,id,op,args,until,admin));
+                            op=="gui.launch"||op=="gui.close"||op=="desktop.act"||op=="bridge.maintenance"||op=="job.start"||op=="job.cancel";
+                        return Wire.Reply(id,change ? Tracked(owner,id,op,args,until,admin,liveOwner) : Execute(owner,id,op,args,until,admin,liveOwner));
                     } finally { lock(modeGate) active--; }
                 } finally { quota.Release(); }
             } catch(Rejected e) { return Wire.Failure(id,e.Code,e.Result); }

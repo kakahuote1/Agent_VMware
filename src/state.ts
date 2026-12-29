@@ -151,10 +151,10 @@ export class State {
       return this.target(t.id).generation;
     });
   }
-  finish(vm:string,id:string,phase:"verified"|"failed"|"unknown",code:string|null,summary?:object){
+  finish(vm:string,id:string,phase:"verified"|"failed"|"unknown"|"unobserved",code:string|null,summary?:object){
     this.tx(()=>{
       ensure(this.one("SELECT op FROM leases WHERE vmId=? AND op=? AND expires>?",vm,id,this.now()),"LEASE_LOST","操作租约已失效，需核实结果",{operationId:id});
-      this.run("UPDATE operations SET phase=?,code=?,effect=CASE WHEN ?='verified' THEN 'confirmed' WHEN phase='pending' THEN 'none' WHEN ?='unknown' THEN 'unknown' ELSE 'failed' END,updated=?,summary=? WHERE operationId=?",phase,code,phase,phase,this.now(),summary?JSON.stringify(summary):null,id);
+      this.run("UPDATE operations SET phase=?,code=?,effect=CASE WHEN ?='verified' THEN 'confirmed' WHEN phase='pending' THEN 'none' WHEN ? IN ('unknown','unobserved') THEN ? ELSE 'failed' END,updated=?,summary=? WHERE operationId=?",phase,code,phase,phase,phase,this.now(),summary?JSON.stringify(summary):null,id);
       if(phase==="unknown") this.run("UPDATE machines SET frozen=? WHERE id=?",id,vm);
       this.run("DELETE FROM leases WHERE op=?",id);
     });

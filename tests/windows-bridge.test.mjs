@@ -35,15 +35,22 @@ async function compile(work) {
   }
   const exe=path.join(work,"WindowsTests.exe");
   invoke(path.join(process.env.WINDIR,"Microsoft.NET","Framework64","v4.0.30319","csc.exe"),
-    ["/nologo","/define:TESTING","/utf8output","/codepage:65001","/warnaserror+","/main:AgentVMware.Offline","/r:System.Web.Extensions.dll","/out:"+exe,...cs],work);
+    ["/nologo","/define:TESTING","/utf8output","/codepage:65001","/warnaserror+","/main:AgentVMware.Offline","/r:System.Web.Extensions.dll",
+      "/lib:"+path.join(process.env.WINDIR,"Microsoft.NET","Framework64","v4.0.30319","WPF"),
+      "/r:System.Drawing.dll","/r:System.Security.dll","/r:WindowsBase.dll","/r:UIAutomationClient.dll","/r:UIAutomationTypes.dll","/out:"+exe,...cs],work);
   return exe;
 }
-test("W01–W12 W14 actual C# offline protocol, transfer, process, GUI identity and policy",{skip:!windows},async t=>{
+test("W01–W12 W14–W18 W20 C# protocol, background processes, desktop policy and message-only Edit",{skip:!windows},async t=>{
   const work=await sandbox(t);
   const log=invoke(await compile(work),["unit",path.join(work,"offline")],work);
-  assert.equal(log.split("PASS").length-1,6,log);
+  assert.equal(log.split("PASS").length-1,11,log);
+  assert.match(log,/W20 message-only Edit caret, selection and clearing PASS/);
   assert.match(log,/GUI fixed arguments authorization and configuration binding PASS/);
-  for(let i=1;i<=14;i++)if(i!==13)assert.match(log,new RegExp("W"+String(i).padStart(2,"0")));
+  for(let i=1;i<=18;i++)if(i!==13)assert.match(log,new RegExp("W"+String(i).padStart(2,"0")));
+});
+test("W19 offline upgrade checks, fixed firewall path and real file rollback",{skip:!windows},async t=>{
+  const work=await sandbox(t);
+  assert.match(ps(work,path.join(guest,"tests","Upgrade.ps1"),[]),/W19 upgrade policy and task rollback PASS/);
 });
 test("W10–W13 media hashes, tamper detection and refusal to replace previous builds",{skip:!windows},async t=>{
   const work=await sandbox(t),out=path.join(work,"新版 目录");
@@ -53,7 +60,17 @@ test("W10–W13 media hashes, tamper detection and refusal to replace previous b
   ps(work,verify,["-VerifyMedia"]);
   const manifest=JSON.parse(await readFile(path.join(out,"manifest.json"),"utf8"));
   assert.equal(manifest.protocol,3);
-  assert.equal(manifest.version,"1.0.1");
+  assert.equal(manifest.version,"1.1.0");
+  const platform=spawnSync("powershell.exe",["-NoLogo","-NoProfile","-NonInteractive","-File",verify,"-Preflight"],
+    {cwd:work,encoding:"utf8",timeout:10000,windowsHide:true,env:{...process.env,TEMP:work,TMP:work}});
+  assert.ifError(platform.error);
+  if(platform.status===0)assert.match(platform.stdout,/Platform, account and media passed/);
+  else assert.match(platform.stderr,/dedicated non-elevated standard account/);
+  const example=JSON.parse(await readFile(path.join(out,"programs.example.json"),"utf8"));
+  assert.deepEqual(example.programs.ipconfig.argumentSets,[[],["/all"]]);
+  const defaults=JSON.parse(await readFile(path.join(out,"config.example.json"),"utf8"));
+  assert.deepEqual(defaults.programs,{});
+  assert.deepEqual(defaults.apps,{});
   const image=await readFile(path.join(out,"AgentVMware.Bridge.exe"));
   assert.ok(/requestedExecutionLevel\s+level=["']asInvoker["']/.test(image.toString("latin1")),"Require an asInvoker executable");
   const bad=path.join(work,"empty-config.json");
@@ -65,6 +82,7 @@ test("W10–W13 media hashes, tamper detection and refusal to replace previous b
   t.diagnostic("Packaged check with empty configuration: "+check.stderr.trim());
   assert.equal(manifest.interactiveLauncher,true);
   assert.ok(manifest.files.some(f=>f.name==="interactive.ps1"));
+  assert.ok(manifest.files.some(f=>f.name==="update.ps1"));
   assert.ok(!manifest.files.some(f=>/\.(pem|pfx|key|cer|p12|token|xml)$/i.test(f.name)));
   const marker=path.join(out,"watchdog.ps1");
   await writeFile(marker,"# tampered test content");
@@ -75,6 +93,7 @@ test("W10–W13 media hashes, tamper detection and refusal to replace previous b
   ps(work,build,["-OutDir",core,"-CoreOnly"]);
   ps(work,path.join(core,"install.ps1"),["-VerifyMedia"]);
   assert.ok(!(await readdir(core)).includes("interactive.ps1"));
+  assert.ok(!(await readdir(core)).includes("update.ps1"));
 });
 async function cert(work,name) {
   const prefix=name+"-"+randomUUID();
@@ -118,6 +137,25 @@ test("W01 W03–W07 W11 real disposable loopback mTLS to C# guest",{
       {sessionId:randomUUID()},{deadline:Date.now()+8000}),e=>["BRIDGE_UNAVAILABLE","BRIDGE_DISCONNECTED"].includes(e.code));
     assert.equal((await run("file.stat",{path:"workspace:/"})).directory,true);
     await assert.rejects(run("command",{program:"fail",argv:["fail"]}),{code:"COMMAND_FAILED"});
+    assert.ok(["job.start","job.status","job.cancel"].every(op=>info.capabilities.includes(op)));
+    assert.ok(!info.capabilities.some(op=>op.startsWith("desktop.")));
+    await assert.rejects(run("desktop.observe",{launchId:randomUUID()}),{code:"INTERACTIVE_SESSION_REQUIRED"});
+    const job=await run("job.start",{program:"wait",argv:["wait"],durationMs:10000});
+    const targetOperationId=job.jobId;
+    assert.equal((await run("job.status",{targetOperationId})).state,"running");
+    assert.equal((await run("job.cancel",{targetOperationId})).phase,"cancel_requested");
+    const completion=async jobId=>{
+      for(let count=0;count<70;count++){
+        const status=await run("job.status",{targetOperationId:jobId});
+        if(status.state!=="running")return status;
+        await new Promise(resolve=>setTimeout(resolve,50));
+      }
+      assert.fail("No terminal state");
+    };
+    assert.equal((await completion(targetOperationId)).state,"cancelled");
+    const expired=await completion((await run("job.start",{program:"wait",argv:["wait"],durationMs:1000})).jobId);
+    assert.equal(expired.state,"timed_out");
+    assert.equal(expired.timedOut,true);
     await assert.rejects(run("bridge.maintenance",{seconds:10}),{code:"ADMIN_REQUIRED"});
     const filename="workspace:/空 文件.txt";
     const empty=await run("file.write",{path:filename,text:""});

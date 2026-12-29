@@ -7,7 +7,7 @@ using System.Threading;
 using Map = System.Collections.Generic.Dictionary<string,object>;
 
 namespace AgentVMware {
-    internal static class Offline {
+    internal static partial class Offline {
         static Backend server;
         static Map cfg;
         static string work,state;
@@ -193,7 +193,8 @@ namespace AgentVMware {
             }
             try {
                 server=new Backend(cfg);
-                Identity(); Transfer(); Processes(); GUI(); AppArguments(); Configuration();
+                Identity(); Transfer(); Processes(); GUI(); AppArguments();
+                PlatformPrograms(); BackgroundJobs(); DesktopPolicy(); DesktopQueue(); ClassicEditPolicy(); Configuration();
                 return 0;
             } catch(Exception e) {
                 Console.Error.WriteLine(e.ToString());

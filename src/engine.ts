@@ -7,11 +7,14 @@ import {definitions,describe,parse,extract,risky,flowSchema,findSchema,inspectDo
 import {State,type Target} from "./state.js";
 import {inventory,readVmx,Workstation} from "./workstation/index.js";
 import {guestCall,type Profile} from "./guest/index.js";
+import {manage,fleetTarget,templates} from "./workstation/manage.js";
 
 
 type Host=(cfg:Config,m:Machine|undefined,op:string,a:Input,ctx:Context)=>Promise<any>;
 export interface Dependencies {
   load:()=>Config;
+  replace?:(expected:Config,updated:Config)=>void;
+  fleetRunner?:typeof import("./common.js").execFileBounded;
   paths?:()=>Promise<string[]>;
   read?: (path:string)=>Promise<{uuid:string;name:string}>;
   host?:Host;
@@ -23,7 +26,7 @@ const changedPower=new Set(["power.start","power.stop","power.suspend","power.re
 
 // Keep the handshake fields needed by verify.ps1, never expose the transport's private identity.
 export function connectionResult(profile:Profile,info:Input) {
-  return {ready:true,capabilities:info.capabilities,...(profile.kind==="bridge"?
+  return {ready:true,capabilities:info.capabilities,...(profile.kind==="ssh"&&info.desktop?{desktop:info.desktop}:{}),...(profile.kind==="bridge"?
     {instanceId:info.instanceId,interactive:info.interactive===true,...(info.readiness?{readiness:info.readiness}:{})}: {})};
 }
 const privateErrors=new Set(["TIMEOUT","CANCELLED","PROCESS_ERROR","CHILD_EXIT_UNVERIFIED","LEASE_LOST","OUTPUT_ERROR","STDIN_FAILED","INTERNAL","EFFECT_UNVERIFIED","BRIDGE_TIMEOUT","CONNECTION_LOST"]);
@@ -65,7 +68,7 @@ export class Engine {
     return rights.includes("inspect")&&rights.includes(permission);
   }
   private registered(c:Config,key:string,permission:Right="inspect"){
-    const m=c.machines.find(item=>item.vmId===key);
+    const m=key==="_fleet"?fleetTarget(c):c.machines.find(item=>item.vmId===key);
     ensure(m,"VM_MISSING","必须明确选择一台已登记的虚拟机");
     ensure(this.can(m,permission),"PERMISSION_DENIED","调用方没有此目标的操作权限",{permission});
     return m;
@@ -112,7 +115,7 @@ export class Engine {
     ensure(input && typeof input==="object" && !Array.isArray(input),"INVALID_ARGUMENT","参数必须为对象");
     const a=input as Input;
     ensure(Buffer.byteLength(JSON.stringify(a))<=1024*1024,"REQUEST_TOO_LARGE","请求超过 1 MiB");
-    const ctx:Context={...context,deadline:Math.min(context?.deadline??Infinity,Date.now()+(typeof a.timeoutMs==="number"?a.timeoutMs:30000))};
+    const ctx:Context={...context,deadline:Math.min(context?.deadline??Infinity,Date.now()+(typeof a.timeoutMs==="number"?a.timeoutMs:["vm.install","iso.fetch"].includes(a.action)?600000:30000))};
     remaining(ctx);
     const c=this.services.load();
     let result:Input;
@@ -140,13 +143,16 @@ export class Engine {
         const allowed=m?this.can(m,d.permission):undefined;
         let reason:string|undefined;
         if(m && !allowed)reason="PERMISSION_DENIED";
+        else if(m&&(m.vmId==="_fleet"&&!["fleet","iso.fetch","vm.create","vm.install","operation"].includes(op)||m.vmId!=="_fleet"&&["fleet","iso.fetch","vm.create","vm.install"].includes(op)))reason="VM_TARGET_REQUIRED";
+        else if(m&&d.permission==="manage"&&!c.fleet?.clients.includes(this.client))reason="PERMISSION_DENIED";
         else if(m&&d.route==="guest"){
           if(!profile)reason="GUEST_CHANNEL_REQUIRED";
           else if(profile.kind==="bridge-v2")reason="UPGRADE_REQUIRED";
-          else if(profile.kind==="ssh"&&(op.startsWith("gui")||["bridge.maintenance","job.cancel","guest.operation"].includes(op)))reason="UNSUPPORTED";
+          else if(profile.kind==="ssh"&&["bridge.maintenance","guest.operation"].includes(op))reason="UNSUPPORTED";
+          else if(op==="job.start"&&!this.can(m,"command")||op.startsWith("desktop.")&&!this.can(m,"gui")||op.startsWith("gui")&&profile.kind==="ssh"&&!this.can(m,"desktop"))reason="PERMISSION_DENIED";
           else if(!m.guestBinding)reason="PAIRING_REQUIRED";
         }
-        return {...describe(op,d,!!a.op),allowed,reason,readiness:"not_probed"};
+        return {...describe(op,d,!!a.op),allowed:reason==="PERMISSION_DENIED"||reason==="VM_TARGET_REQUIRED"?false:allowed,reason,readiness:"not_probed"};
       });
       return {operations:ops};
     }
@@ -162,11 +168,18 @@ export class Engine {
   private async call(c:Config,{op,def,a}:{op:string;def:Def;a:Input},ctx:Context):Promise<Input>{
     const m=this.registered(c,a.vmId,def.permission);
     if(op==="operation")return this.db.receipt(m.vmId,this.client,a.operationId);
+    const entry=m.vmId==="_fleet";
+    ensure(entry===["fleet","vm.create","vm.install","iso.fetch"].includes(op),"VM_TARGET_REQUIRED","创建和模板操作请选择 _fleet，其余操作须指定实际目标");
+    if(def.permission==="manage")ensure(c.fleet?.clients.includes(this.client),"PERMISSION_DENIED","未获专用目录管理权限");
+    if(op==="fleet"){
+      const current=this.db.observe(m.vmId,machineDigest(c,m));
+      return {vmId:m.vmId,generation:current.generation,frozen:current.frozen,templates};
+    }
     if(op==="disconnect"){
       ensure(this.connections.get(a.sessionId)?.vmId===m.vmId,"SESSION_INVALID","只能断开本次会话");
       await this.release(a.sessionId);return {disconnected:true};
     }
-    const t=await this.resolve(c,m,ctx,def.change||op==="connect"||op==="snapshot.prepare_delete");
+    const t=entry?this.db.observe(m.vmId,machineDigest(c,m)):await this.resolve(c,m,ctx,def.change||op==="connect"||op==="snapshot.prepare_delete");
     if(op==="transfer")return this.db.transfer(t,this.client,a.transferId)!;
     const status=async()=>{
       const s=await this.host(c,m,"status",{},ctx);
@@ -178,6 +191,9 @@ export class Engine {
     const profile=m.profile?c.profiles[m.profile]:undefined;
     if(def.route==="guest"){
       ensure(profile,"GUEST_CHANNEL_REQUIRED","尚未登记客户机通道");
+      if(op==="job.start")this.registered(c,m.vmId,"command");
+      if(op.startsWith("desktop."))this.registered(c,m.vmId,"gui");
+      if(op.startsWith("gui")&&profile.kind==="ssh")this.registered(c,m.vmId,"desktop");
       if(op==="connect"){
         ensure(!a.channel||profile.kind===a.channel,"CHANNEL_MISMATCH","不允许切换通道");
         ensure(!a.waitForReady||profile.kind==="bridge","UNSUPPORTED","waitForReady 仅用于已配对的 Bridge v3");
@@ -188,7 +204,9 @@ export class Engine {
         ensure(m.guestBinding||profile.kind==="bridge-v2","PAIRING_REQUIRED","先在本机核对并登记客户机身份");
         const sessionId=randomUUID();
         try{
-          const info=await this.guest(profile,"connect",{sessionId,...(a.waitForReady?{waitForReady:true}:{})},ctx);
+          const info=await this.guest(profile,"connect",{sessionId,...(a.waitForReady?{waitForReady:true}:{}),
+            ...(profile.kind==="ssh"&&this.can(m,"desktop")&&this.can(m,"gui")?{enableDesktop:true}:{}),
+            ...(profile.kind==="ssh"&&this.can(m,"jobs")&&this.can(m,"command")?{enableJobs:true}:{})},ctx);
           if(profile.kind==="bridge-v2")return {upgradeRequired:true,ready:false,reachable:!!info.reachable,capabilities:[]};
           ensure(info.ready!==false&&info.identity&&info.binding===m.guestBinding,"IDENTITY_CHANGED","来宾身份与本机登记不匹配");
           this.assertCurrent(c,m);
@@ -212,12 +230,23 @@ export class Engine {
       remaining(context);
       let out;
       try{
-        out=def.route==="host"?await this.host(c,m,op,a,context):await this.guest(profile!,op==="guest.operation"?"operation":op,a,context);
+        if(def.permission==="manage")out=await manage(c,entry?undefined:m,op,a,context,this.services.replace,this.services.fleetRunner);
+        else {
+          if(op==="desktop.observe"||op==="desktop.capture")await context.beforeDispatch?.();
+          out=def.route==="host"?await this.host(c,m,op,a,context):await this.guest(profile!,op==="guest.operation"?"operation":op,a,context);
+        }
       }catch(e){
         if(def.session&&["IDENTITY_CHANGED","SESSION_INVALID","SESSION_EXPIRED","GUEST_IDENTITY_CHANGED"].includes(failure(e).code))await this.release(a.sessionId);
         throw e;
       }
-      ensure(out?.ok!==false && !out?.timedOut && (out?.exitCode==null||out.exitCode===0),"GUEST_FAILED","后端返回失败",{exitCode:out?.exitCode});
+      ensure(out?.ok!==false && (op==="job.status"||op==="job.cancel"||!out?.timedOut && (out?.exitCode==null||out.exitCode===0)),"GUEST_FAILED","后端返回失败",{exitCode:out?.exitCode});
+      if(op==="desktop.act"&&out.verified===false){
+        // A matched reply can prove that the driver dispatched a bounded input
+        // and observed an unchanged window. This is distinct from losing the reply.
+        ensure(out.launchId===a.launchId&&out.previousRevision===a.revision&&out.actionType===a.actionType&&
+          typeof out.revision==="string"&&/^[0-9a-f]{64}$/.test(out.revision)&&out.changed===false,
+          "EFFECT_UNVERIFIED","桌面动作缺少可核实的窗口回执");
+      }
       return asObj(out);
     };
     if(!def.change){
@@ -228,13 +257,14 @@ export class Engine {
     return this.change(c,m,t,op,a,ctx,run);
   }
   private assertCurrent(c:Config,m:Machine){
-    const latest=this.services.load(),updated=latest.machines.find(x=>x.vmId===m.vmId);
+    const latest=this.services.load(),updated=m.vmId==="_fleet"?fleetTarget(latest):latest.machines.find(x=>x.vmId===m.vmId);
     ensure(updated&&machineDigest(c,m)===machineDigest(latest,updated),"STALE_GENERATION","登记版本已变化");
   }
   private async change(c:Config,m:Machine,t:Target,op:string,a:Input,ctx:Context,run:(context:Context)=>Promise<Input>){
     const {approvalId,timeoutMs,...args}=a;
     const binding=digest(args);
-    const needs=risky(op,a);
+    const diagnostic=op==="command"&&m.profile&&c.profiles[m.profile]?.kind==="bridge"&&a.program!=="hostname";
+    const needs=risky(op,a)||!!diagnostic;
     if(needs&&!approvalId){
       const {name,nodeId,treeVersion,app,launchId,mode,seconds,path,hostPath,expectedSha256,overwrite,requestId,action,changeTarget,recoveryTarget,necessity}=a;
       let snapshotPath:string[]|undefined;
@@ -244,7 +274,10 @@ export class Engine {
         ensure(match && (match.nodeId??match.id)===nodeId && verified.treeVersion===treeVersion && match.name===name,"SNAPSHOT_CHANGED","节点或树版本发生变化，请重新读取快照树");
         snapshotPath=match.path;
       }
-      const preview={alias:m.alias,action,requestId,name,nodeId,treeVersion,snapshotPath,mode,app,launchId,seconds,path,hostPath,expectedSha256,overwrite,changeTarget,recoveryTarget,necessity,requestHash:binding};
+      const describe=["newId","guestOS","template","diskGB","memoryMB","cpus","firmware","network","segment","index","iso","seedIso","serial","slot","program","durationMs","targetOperationId","revision","actionType","key","x","y","toX","toY","delta"];
+      const preview={alias:m.alias,action,requestId,name,nodeId,treeVersion,snapshotPath,mode,app,launchId,seconds,path,hostPath,expectedSha256,overwrite,changeTarget,recoveryTarget,necessity,requestHash:binding,
+        ...Object.fromEntries(describe.filter(k=>Object.hasOwn(a,k)).map(k=>[k,a[k]])),
+        ...(a.newId?{clients:c.fleet?.clients}:{}),...(a.text!==undefined?{textLength:a.text.length}:{}),...(a.argv?{argumentCount:a.argv.length}:{})};
       throw new Fault("APPROVAL_REQUIRED","请通过本机管理命令独立确认此操作，再以原参数和 approvalId 调用",this.db.preview(t,this.client,binding,preview));
     }
     const begin=this.db.begin(t,this.client,a.requestId,op,binding,needs?approvalId:undefined);
@@ -262,7 +295,7 @@ export class Engine {
     const next:Context={...ctx,signal,beforeDispatch:async()=>{
       remaining(next);
       this.assertCurrent(c,m);
-      ensure((await this.read(m.vmx)).uuid===m.uuid,"IDENTITY_CHANGED","即将派发时 VM 身份变化");
+      if(m.vmId!=="_fleet")ensure((await this.read(m.vmx)).uuid===m.uuid,"IDENTITY_CHANGED","即将派发时 VM 身份变化");
       if(a.sessionId)this.db.session(t,this.instance,a.sessionId);
       remaining(next);
       generation=this.db.dispatch(t,operationId,binding,needs?approvalId:undefined,this.client,changedPower.has(op));
@@ -282,12 +315,17 @@ export class Engine {
       }
       const data=await run(next);
       ensure(dispatched||data.dispatched===false||data.unchanged===true,"DISPATCH_GUARD_MISSING","驱动未调用派发检查或确认操作未执行");
-      const summary={exitCode:data.exitCode,bytes:data.bytes,sha256:data.sha256,launchId:data.launchId,powerState:data.powerState,transferId:a.transferId};
+      if(op==="desktop.act"&&data.verified===false&&dispatched){
+        this.db.finish(t.id,operationId,"unobserved","NO_VISIBLE_CHANGE",{launchId:a.launchId,actionType:a.actionType,revision:data.revision});
+        return {...data,vmId:t.id,operationId,generation,phase:"unobserved",effect:"unobserved",retryable:false,
+          next:{tool:"Agent_VMware_run",action:"desktop.observe",launchId:a.launchId}};
+      }
+      const summary={exitCode:data.exitCode,bytes:data.bytes,sha256:data.sha256,launchId:data.launchId,powerState:data.powerState,transferId:a.transferId,newId:data.newId,jobId:data.jobId,backup:data.backup,rollback:data.rollback,diskGB:data.diskGB,previousDiskGB:data.previousDiskGB};
       this.db.finish(t.id,operationId,"verified",null,summary);
       return {...data,vmId:t.id,operationId,transferId:a.transferId,generation,phase:"verified"};
     }catch(e){
       const err=failure(e);
-      const unknown=dispatched&&(privateErrors.has(err.code)||err.details.effect==="unknown"||err.details.phase==="dispatched"||/TIMEOUT|UNCERTAIN|TRANSPORT|GUEST_IO|DISCONNECT/.test(err.code));
+      const unknown=dispatched&&!["desktop.observe","desktop.capture"].includes(op)&&(privateErrors.has(err.code)||err.details.effect==="unknown"||err.details.phase==="dispatched"||/TIMEOUT|UNCERTAIN|TRANSPORT|GUEST_IO|DISCONNECT/.test(err.code));
       this.db.finish(t.id,operationId,unknown?"unknown":"failed",err.code);
       throw new Fault(unknown?"EFFECT_UNVERIFIED":err.code,err.message,{...err.details,operationId,vmId:t.id,transferId:a.transferId,generation,phase:unknown?"dispatched":"failed",cause:err.details.cause??err.code,effect:unknown?"unknown":dispatched?"failed":"none",retryable:false,next:{tool:"Agent_VMware_inspect",kind:"operation",vmId:t.id,operationId}});
     }finally{
@@ -297,6 +335,7 @@ export class Engine {
   }
   private async workflow(c:Config,a:Input,ctx:Context){
     const m=this.registered(c,a.vmId);
+    ensure(m.vmId!=="_fleet","WORKFLOW_ACTION_BLOCKED","管理操作仅限单步审批");
     const t=this.db.observe(m.vmId,machineDigest(c,m));
     ensure(a.generation===t.generation,"STALE_GENERATION","工作流代次已变化");
     const key=digest([t.id,this.client,a.requestId]);

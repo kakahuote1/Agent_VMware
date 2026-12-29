@@ -1,6 +1,6 @@
 {
   "name": "agent-vmware",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "Local VMware Workstation automation with explicit machine and guest sessions",

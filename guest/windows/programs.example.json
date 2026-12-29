@@ -1,0 +1,9 @@
+{
+  "programs": {
+    "hostname": { "path": "C:\\Windows\\System32\\hostname.exe", "args": [] },
+    "whoami": { "path": "C:\\Windows\\System32\\whoami.exe", "argumentSets": [[], ["/user"]] },
+    "ipconfig": { "path": "C:\\Windows\\System32\\ipconfig.exe", "argumentSets": [[], ["/all"]] },
+    "tasklist": { "path": "C:\\Windows\\System32\\tasklist.exe", "argumentSets": [[], ["/FO", "CSV", "/NH"]] },
+    "systeminfo": { "path": "C:\\Windows\\System32\\systeminfo.exe", "argumentSets": [[], ["/FO", "LIST"]] }
+  }
+}
